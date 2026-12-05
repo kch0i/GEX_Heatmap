@@ -1,0 +1,64 @@
+# ---- Secrets & local config (never commit) ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+config.local.*
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.python-version
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# ---- Node / frontend ----
+node_modules/
+.next/
+.nuxt/
+.output/
+.vite/
+.turbo/
+*.tsbuildinfo
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ---- Runtime data (market data, snapshots, DBs) ----
+data/
+cache/
+*.sqlite
+*.sqlite3
+*.db
+*.parquet
+logs/
+*.log
+# Recorded test fixtures ARE committed: keep them under tests/fixtures/
+!tests/fixtures/
+!tests/fixtures/**
+
+# ---- OpenD / broker local files (FutuOpenD.xml can hold login credentials) ----
+*OpenD*.xml
+
+# ---- Editors & OS ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
+
+# ---- Docker ----
+docker-compose.override.yml

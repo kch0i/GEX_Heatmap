@@ -128,10 +128,11 @@ function renderSummary(view) {
   const spotTile = metricTile(copy.spot, price(snapshot.spot), "", spotWhen);
   const spotLabel = spotTile.querySelector("dt");
   spotLabel.textContent += ` · ${copy.et} ${formatTime(eastern, snapshot.spot_time_utc)}`;
+  const regimeColor = { positive: "pos", negative: "neg" }[view.regime];
   byId("metrics").replaceChildren(
     spotTile,
     metricTile(copy.totalGex, money(view.gex_total), signClass(view.gex_total)),
-    metricTile(copy.regime, copy.regimes[view.regime] ?? copy.noData, signClass(view.gex_total)),
+    metricTile(copy.regime, copy.regimes[view.regime] ?? copy.noData, regimeColor),
     ...levels(view).slice(1).map(([key, value]) => metricTile(copy[key], price(value)))
   );
   const included = view === snapshot.aggregate
@@ -183,7 +184,7 @@ function renderBars(view, resetScroll) {
     return;
   }
 
-  const plot = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": copy.strikeChart });
+  const plot = svg("svg", { height, viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": copy.strikeChart });
   for (const [index, row] of rows.entries()) {
     const y = index * barRow;
     const detail = fields.map(field => `${copy.series[field] ?? copy.metricLabels[metric]} ${money(row[field])}`).join(" · ");

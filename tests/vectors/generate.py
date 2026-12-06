@@ -255,9 +255,11 @@ def evaluate(snap):
         if d_src == 0 and sigma > 0:
             d = ref_delta(c["type"], S, c["strike"], T, r, q, sigma)
             quality["recomputed_delta"] += 1
-        elif d_src == 0:
-            d = None  # cannot be recomputed without IV: excluded from DEX
+        elif d_src == 0 and oi > 0:
+            d = None  # cannot be recomputed without IV: excluded from DEX (spec 4)
             quality["missing_delta"] += 1
+        elif d_src == 0:
+            d = 0.0  # OI = 0: contributes 0, not missing (spec 4, v0.2.3)
         if sigma == 0:
             quality["missing_iv"] += 1
         qt = c["quote_time_utc"]
@@ -313,7 +315,7 @@ def evaluate(snap):
             regime = "positive" if total > 0 else "negative"
         return {
             "strikes": ordered,
-            "gex_total": total,
+            "gex_total": total if ordered else None,  # spec 6.4: empty view -> null
             "dex_total": sum_or_none(st["dex"] for st in ordered),
             "vex_total": sum_or_none(st["vex"] for st in ordered),
             "cex_total": sum_or_none(st["cex"] for st in ordered),

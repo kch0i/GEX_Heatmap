@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title></title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div id="sample-banner" class="sample-banner" hidden></div>
+  <main>
+    <header class="masthead">
+      <div>
+        <h1 data-copy="title"></h1>
+        <p id="snapshot-meta" class="meta"></p>
+      </div>
+      <div class="controls">
+        <label><span data-copy="symbol"></span><select id="symbol" disabled></select></label>
+        <label><span data-copy="view"></span><select id="view" disabled></select></label>
+        <label><span data-copy="colors"></span><select id="colors"></select></label>
+      </div>
+    </header>
+    <p id="status" role="status"></p>
+    <div id="dashboard" hidden>
+      <section class="panel summary" aria-labelledby="summary-title">
+        <div class="panel-head">
+          <h2 id="summary-title" data-copy="summary"></h2>
+          <p id="summary-meta" class="meta"></p>
+        </div>
+        <p id="dte-note" class="notice" hidden></p>
+        <dl id="metrics" class="metrics"></dl>
+      </section>
+      <div class="charts">
+        <section class="panel" aria-labelledby="strike-title">
+          <div class="panel-head chart-head">
+            <div>
+              <h2 id="strike-title" data-copy="strikeChart"></h2>
+              <p id="strike-meta" class="meta"></p>
+            </div>
+            <label class="metric-control"><span class="sr-only" data-copy="metric"></span><select id="metric"></select></label>
+          </div>
+          <p id="bar-unit" class="chart-info"></p>
+          <div id="bar-axis"></div>
+          <div id="bars" class="plot-scroll" tabindex="0" aria-labelledby="strike-title"></div>
+          <div id="levels" class="legend"></div>
+        </section>
+        <section class="panel" aria-labelledby="heat-title">
+          <div class="panel-head chart-head">
+            <div>
+              <h2 id="heat-title" data-copy="heatChart"></h2>
+              <p id="heat-meta" class="meta"></p>
+            </div>
+          </div>
+          <p id="heat-scale" class="chart-info heat-scale"></p>
+          <div id="heat" class="plot-scroll heat-scroll" tabindex="0" aria-labelledby="heat-title"></div>
+          <div id="heat-legend" class="legend"></div>
+        </section>
+      </div>
+      <section class="panel quality" aria-labelledby="quality-title">
+        <div class="panel-head">
+          <h2 id="quality-title" data-copy="quality"></h2>
+          <p id="quality-meta" class="meta"></p>
+        </div>
+        <p id="coverage-warning" class="notice" role="status" hidden></p>
+        <dl id="quality-values" class="metrics"></dl>
+      </section>
+    </div>
+    <section class="panel notes" aria-labelledby="notes-title">
+      <h2 id="notes-title" data-copy="notes"></h2>
+      <ul id="method-notes">
+        <li>GEX、Gamma Flip、零 Gamma 和 Call / Put Wall 都是估算。真实持仓和未来价格方向无法由这些数字确定。</li>
+        <li>做市商方向基于客户做多 Put、做空 Call 的假设。实际情况和敞口符号都可能反转。</li>
+        <li>未平仓量每天更新一次。盘中新开的仓位，尤其是 0DTE 仓位，要等下次更新才能反映。</li>
+        <li>接入实盘时，行情来自用户自己的券商账户，可能延迟。各区块标明来源、数据时间和延迟状态。</li>
+        <li>宏观事件或流动性冲击可能使这些结构失效。</li>
+        <li>本工具仅用于计算和展示，不提供投资建议或交易信号，也不会代用户下单。期权风险很高，适用性因人而异。</li>
+      </ul>
+    </section>
+  </main>
+  <div id="tooltip" role="tooltip" hidden></div>
+</body>
+</html>

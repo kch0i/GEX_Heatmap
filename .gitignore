@@ -48,6 +48,9 @@ logs/
 # Recorded test fixtures ARE committed: keep them under tests/fixtures/
 !tests/fixtures/
 !tests/fixtures/**
+# The web sample's synthetic result JSON is committed too
+!web/data/
+!web/data/**
 
 # ---- OpenD / broker local files (FutuOpenD.xml can hold login credentials) ----
 *OpenD*.xml

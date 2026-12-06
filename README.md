@@ -34,6 +34,20 @@ python -m pytest
 python tests/vectors/generate.py
 ```
 
+## 网页示例
+
+示例展示 SPY 和 QQQ 的合成期权数据。从仓库根目录启动本地服务，然后在浏览器打开 `http://127.0.0.1:8000`。
+
+```bash
+python -m http.server --bind 127.0.0.1 -d web
+```
+
+仓库已附上计算结果。要重新生成，安装项目后在仓库根目录运行：
+
+```bash
+python -m gex_heatmap.sample --out web/data
+```
+
 ## 从 OpenD 取数
 
 1. 安装 OpenD 依赖（需要用户自己在本机运行并登录富途 / moomoo OpenD，仅监听 `127.0.0.1:11111`）：

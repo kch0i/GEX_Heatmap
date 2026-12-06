@@ -1,0 +1,87 @@
+{
+  "schema": "gex_expected_v1",
+  "fixture": "edge_cases",
+  "tolerance": {
+    "money_rel": 1e-09,
+    "money_abs": 1e-06,
+    "vex_cex_rel": 1e-05,
+    "vex_cex_abs": 0.001,
+    "price_abs": 1e-09,
+    "zero_gamma_abs": "0.01 * spot * sweep_step",
+    "ratio_abs": 1e-12
+  },
+  "expirations": [
+    {
+      "expiry": "2026-12-08",
+      "strikes": [
+        {
+          "K": 100.0,
+          "gex": 0.0,
+          "gex_call": 500000.0,
+          "gex_put": -500000.0,
+          "dex": 5000000.0,
+          "vex": null,
+          "cex": null,
+          "oi_call": 1000,
+          "oi_put": 1000
+        }
+      ],
+      "gex_total": 0.0,
+      "dex_total": 5000000.0,
+      "vex_total": null,
+      "cex_total": null,
+      "call_wall": 100.0,
+      "put_wall": 100.0,
+      "gamma_flip": null,
+      "gamma_flip_all": [],
+      "regime": "neutral"
+    }
+  ],
+  "aggregate": {
+    "expiries": [
+      "2026-12-08"
+    ],
+    "strikes": [
+      {
+        "K": 100.0,
+        "gex": 0.0,
+        "gex_call": 500000.0,
+        "gex_put": -500000.0,
+        "dex": 5000000.0,
+        "vex": null,
+        "cex": null,
+        "oi_call": 1000,
+        "oi_put": 1000
+      }
+    ],
+    "gex_total": 0.0,
+    "dex_total": 5000000.0,
+    "vex_total": null,
+    "cex_total": null,
+    "call_wall": 100.0,
+    "put_wall": 100.0,
+    "gamma_flip": null,
+    "gamma_flip_all": [],
+    "regime": "neutral",
+    "zero_gamma": null,
+    "zero_gamma_edge_signs": [
+      0,
+      0
+    ]
+  },
+  "quality": {
+    "contracts_total": 3,
+    "excluded_expired": 0,
+    "missing_oi": 0,
+    "missing_greeks": 1,
+    "missing_greeks_oi": 900,
+    "missing_iv": 2,
+    "missing_delta": 1,
+    "recomputed_gamma": 0,
+    "recomputed_delta": 0,
+    "missing_multiplier": 0,
+    "stale_quotes": 0,
+    "coverage_oi": 0.6896551724137931,
+    "gamma_src_vs_bs_median_rel_diff": null
+  }
+}

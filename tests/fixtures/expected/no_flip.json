@@ -142,6 +142,7 @@
     "missing_greeks": 0,
     "missing_greeks_oi": 0,
     "missing_iv": 0,
+    "missing_delta": 0,
     "recomputed_gamma": 0,
     "recomputed_delta": 0,
     "missing_multiplier": 0,

@@ -11,7 +11,7 @@ from conftest import EXPECTED, FIXTURES, TESTS, VECTORS, fixture_names, load_exp
 
 REQUIRED_FIXTURES = {
     "basic_two_expiries", "no_flip", "multi_flip", "zero_on_strike", "missing_data",
-    "expired_and_0dte", "zero_gamma_sweep", "aggregate_first_n",
+    "expired_and_0dte", "zero_gamma_sweep", "aggregate_first_n", "edge_cases", "spot_missing",
 }
 CONTRACT_KEYS = {"code", "type", "strike", "expiry", "oi", "multiplier", "gamma", "delta", "iv_pct", "quote_time_utc"}
 
@@ -31,7 +31,10 @@ def test_fixture_shape(name):
         assert c["expiry"] in snap["expiry_close_utc"]
     exp = load_expected(name)
     assert exp["schema"] == "gex_expected_v1" and exp["fixture"] == name
-    assert {"expirations", "aggregate", "quality"} <= set(exp)
+    if "error" in exp:  # compute() must raise this exception type instead of returning a result
+        assert exp["error"] == "ValueError"
+    else:
+        assert {"expirations", "aggregate", "quality"} <= set(exp)
 
 
 def test_regeneration_is_identical(tmp_path: Path):

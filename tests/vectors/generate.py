@@ -219,8 +219,10 @@ def evaluate(snap):
     S, r, q = snap["spot"], p["r"], p["q"]
     as_of = parse(snap["as_of_utc"])
     quality = {"contracts_total": len(snap["contracts"]), "excluded_expired": 0, "missing_oi": 0,
-               "missing_greeks": 0, "missing_greeks_oi": 0, "missing_iv": 0, "recomputed_gamma": 0,
-               "recomputed_delta": 0, "missing_multiplier": 0, "stale_quotes": 0}
+               "missing_greeks": 0, "missing_greeks_oi": 0, "missing_iv": 0, "missing_delta": 0,
+               "recomputed_gamma": 0, "recomputed_delta": 0, "missing_multiplier": 0, "stale_quotes": 0}
+    if S is None or not isinstance(S, (int, float)) or not math.isfinite(S) or S <= 0:
+        raise ValueError("spot is missing or invalid")
     included = []
     rel_diffs = []
     for c in snap["contracts"]:
@@ -232,7 +234,8 @@ def evaluate(snap):
         if oi is None or oi < 0:
             quality["missing_oi"] += 1
             continue
-        g, d = c["gamma"] or 0.0, c["delta"] or 0.0
+        g = c["gamma"] or 0.0  # null is treated like 0 ("no value"), spec v0.2.2
+        d_src = c["delta"] or 0.0
         sigma = (c["iv_pct"] or 0.0) / 100
         if oi > 0 and g == 0 and sigma == 0:
             quality["missing_greeks"] += 1
@@ -245,12 +248,16 @@ def evaluate(snap):
         if sigma > 0 and g == 0:
             g = ref_gamma(c["type"], S, c["strike"], T, r, q, sigma)
             quality["recomputed_gamma"] += 1
-        elif sigma > 0 and oi > 0 and c["gamma"] > 0:
+        elif sigma > 0 and oi > 0 and g > 0:
             bs = ref_gamma(c["type"], S, c["strike"], T, r, q, sigma)
-            rel_diffs.append(abs(bs - c["gamma"]) / c["gamma"])
-        if sigma > 0 and d == 0:
+            rel_diffs.append(abs(bs - g) / g)
+        d = d_src
+        if d_src == 0 and sigma > 0:
             d = ref_delta(c["type"], S, c["strike"], T, r, q, sigma)
             quality["recomputed_delta"] += 1
+        elif d_src == 0:
+            d = None  # cannot be recomputed without IV: excluded from DEX
+            quality["missing_delta"] += 1
         if sigma == 0:
             quality["missing_iv"] += 1
         qt = c["quote_time_utc"]
@@ -258,7 +265,7 @@ def evaluate(snap):
             quality["stale_quotes"] += 1
         s = 1 if c["type"] == "CALL" else -1
         row = {"expiry": c["expiry"], "K": c["strike"], "type": c["type"], "oi": oi, "T": T, "sigma": sigma,
-               "gex": s * g * oi * m * S * S * 0.01, "dex": s * d * oi * m * S,
+               "gex": s * g * oi * m * S * S * 0.01, "dex": None if d is None else s * d * oi * m * S,
                "vex": None, "cex": None, "s": s, "m": m}
         if sigma > 0:
             row["vex"] = s * ref_vanna(c["type"], S, c["strike"], T, r, q, sigma) * oi * m * S * 0.01
@@ -277,9 +284,10 @@ def evaluate(snap):
         strikes = {}
         for x in rows:
             st = strikes.setdefault(x["K"], {"K": x["K"], "gex": 0.0, "gex_call": 0.0, "gex_put": 0.0,
-                                             "dex": 0.0, "vex": None, "cex": None, "oi_call": 0, "oi_put": 0})
+                                             "dex": None, "vex": None, "cex": None, "oi_call": 0, "oi_put": 0})
             st["gex"] += x["gex"]
-            st["dex"] += x["dex"]
+            if x["dex"] is not None:  # spec 4: a strike with no contract that has delta stays null
+                st["dex"] = (st["dex"] or 0.0) + x["dex"]
             if x["vex"] is not None:  # spec 6.4: a strike with no contract that has IV stays null
                 st["vex"] = (st["vex"] or 0.0) + x["vex"]
                 st["cex"] = (st["cex"] or 0.0) + x["cex"]
@@ -296,17 +304,24 @@ def evaluate(snap):
             pts.append((st["K"], cum))
         flips = crossings(pts)
         total = sum(st["gex"] for st in ordered)
+        scale = sum(abs(st["gex"]) for st in ordered)
+        if not ordered:
+            regime = None
+        elif is_zero(total, scale):
+            regime = "neutral"
+        else:
+            regime = "positive" if total > 0 else "negative"
         return {
             "strikes": ordered,
             "gex_total": total,
-            "dex_total": sum(st["dex"] for st in ordered),
+            "dex_total": sum_or_none(st["dex"] for st in ordered),
             "vex_total": sum_or_none(st["vex"] for st in ordered),
             "cex_total": sum_or_none(st["cex"] for st in ordered),
             "call_wall": wall({st["K"]: st["gex_call"] for st in ordered}, S),
             "put_wall": wall({st["K"]: st["gex_put"] for st in ordered}, S),
             "gamma_flip": nearest(flips, S),
             "gamma_flip_all": flips,
-            "regime": "positive" if total > 0 else "negative",
+            "regime": regime,
         }
 
     expiries = sorted({x["expiry"] for x in included})
@@ -327,7 +342,12 @@ def evaluate(snap):
         pts.append((s2, G))
     roots = crossings(pts)
     agg["zero_gamma"] = nearest(roots, S)
-    agg["zero_gamma_edge_signs"] = None if roots else [int(math.copysign(1, pts[0][1])), int(math.copysign(1, pts[-1][1]))]
+    g_scale = max(abs(y) for _, y in pts)
+
+    def sign0(y):
+        return 0 if is_zero(y, g_scale) else (1 if y > 0 else -1)
+
+    agg["zero_gamma_edge_signs"] = None if roots else [sign0(pts[0][1]), sign0(pts[-1][1])]
 
     return {"expirations": out_exp, "aggregate": agg, "quality": quality}
 
@@ -481,6 +501,35 @@ def fx_aggregate_first_n():
     return snap, exp
 
 
+def fx_edge_cases():
+    """Spec v0.2.2: missing delta without IV, neutral regime, all-zero sweep, an expiry whose
+    contracts are all excluded does not take an aggregate slot."""
+    cs = [
+        contract("2026-12-07", "PUT", 100.0, 900, 0.0, 0.0, 0.0),          # missing greeks -> whole expiry excluded
+        contract("2026-12-08", "CALL", 100.0, 1000, 0.05, None, None),     # gamma only: missing_delta + missing_iv
+        contract("2026-12-08", "PUT", 100.0, 1000, 0.05, -0.5, None),      # cancels the call's GEX -> neutral
+    ]
+    snap = snapshot(cs, params={"aggregate_first_n": 1})
+    exp = evaluate(snap)
+    x = exp["expirations"]
+    assert [e["expiry"] for e in x] == ["2026-12-08"] and exp["aggregate"]["expiries"] == ["2026-12-08"]
+    assert x[0]["regime"] == "neutral" and x[0]["strikes"][0]["vex"] is None
+    assert x[0]["dex_total"] == 5_000_000.0  # only the put has a delta
+    assert exp["quality"]["missing_delta"] == 1 and exp["quality"]["missing_iv"] == 2
+    assert exp["aggregate"]["zero_gamma"] is None and exp["aggregate"]["zero_gamma_edge_signs"] == [0, 0]
+    return snap, exp
+
+
+def fx_spot_missing():
+    snap = snapshot([contract("2026-12-07", "CALL", 100.0, 1000, 0.05, 0.5, 20.0)])
+    snap["spot"] = None
+    try:
+        evaluate(snap)
+    except ValueError:
+        return snap, {"error": "ValueError"}
+    raise AssertionError("missing spot must raise ValueError")
+
+
 FIXTURES = {
     "basic_two_expiries": fx_basic_two_expiries,
     "no_flip": fx_no_flip,
@@ -490,6 +539,8 @@ FIXTURES = {
     "expired_and_0dte": fx_expired_and_0dte,
     "zero_gamma_sweep": fx_zero_gamma_sweep,
     "aggregate_first_n": fx_aggregate_first_n,
+    "edge_cases": fx_edge_cases,
+    "spot_missing": fx_spot_missing,
 }
 
 

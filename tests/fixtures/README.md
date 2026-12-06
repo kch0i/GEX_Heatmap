@@ -16,6 +16,8 @@ How to compare a result with an expected file:
 - `zero_gamma`: absolute tolerance `0.01 * spot * sweep_step`.
 - Ratios (`coverage_oi`, `gamma_src_vs_bs_median_rel_diff`): `ratio_abs`.
 - Counts and strings must match exactly. Lists must match in order and length.
+- If the expected file has `"error": "ValueError"`, `compute()` must raise `ValueError` for that input
+  and return nothing.
 
 Regenerate with `python tests/vectors/generate.py`; the self-check test fails if the committed
 files differ from a fresh run.

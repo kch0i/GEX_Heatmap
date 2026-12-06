@@ -84,11 +84,11 @@ def contract_exposure(contract, spot, seconds_remaining, as_of, params, quality,
         cex = weight * bs.charm * spot / 365
     else:
         quality["missing_iv"] += 1
-        if source_gamma and not delta:
+        if oi == 0:
+            delta = 0.0
+        elif source_gamma and not delta:
             quality["missing_delta"] += 1
             delta = None
-        elif oi == 0 and delta is None:
-            delta = 0.0
 
     return Exposure(
         strike=strike,

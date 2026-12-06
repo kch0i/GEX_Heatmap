@@ -100,6 +100,19 @@ def test_delta_unavailable_without_iv(delta):
     assert aggregate["zero_gamma_edge_signs"] == [0, 0]
 
 
+@pytest.mark.parametrize("delta", [None, 0])
+def test_zero_oi_with_gamma_but_without_delta_or_iv(delta):
+    snapshot = load_fixture("no_flip")
+    contract = snapshot["contracts"][0]
+    snapshot["contracts"] = [{**contract, "oi": 0, "delta": delta, "iv_pct": None}]
+    result = compute(snapshot)
+    for view in (result["expirations"][0], result["aggregate"]):
+        assert view["strikes"][0]["dex"] == 0
+        assert view["dex_total"] == 0
+    assert result["quality"]["missing_delta"] == 0
+    assert result["quality"]["missing_iv"] == 1
+
+
 def test_expiry_without_included_contracts():
     snapshot = load_fixture("aggregate_first_n")
     first_expiry = min(snapshot["expiry_close_utc"])

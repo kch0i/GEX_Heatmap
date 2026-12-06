@@ -171,7 +171,7 @@ def test_all_contracts_excluded_produces_empty_and_null_regime():
     agg = res["aggregate"]
     assert agg["expiries"] == []
     assert agg["strikes"] == []
-    assert agg["gex_total"] == 0.0
+    assert agg["gex_total"] is None
     assert agg["dex_total"] is None
     assert agg["vex_total"] is None
     assert agg["cex_total"] is None
@@ -184,3 +184,87 @@ def test_all_contracts_excluded_produces_empty_and_null_regime():
     assert agg["zero_gamma_edge_signs"] == [0, 0]
     assert res["quality"]["coverage_oi"] == 0.0
     assert res["quality"]["gamma_src_vs_bs_median_rel_diff"] is None
+
+
+def test_dte_calendar_uses_america_new_york_date():
+    snap = copy.deepcopy(load_fixture("basic_two_expiries"))
+    # 2026-12-05T02:00:00Z is 2026-12-04 21:00 EST in America/New_York
+    snap["as_of_utc"] = "2026-12-05T02:00:00Z"
+    res = compute(snap)
+    dte_by_exp = {e["expiry"]: e["dte_calendar"] for e in res["expirations"]}
+    assert dte_by_exp["2026-12-07"] == 3
+    assert dte_by_exp["2026-12-11"] == 7
+
+
+def test_exclusion_order_greeks_before_multiplier():
+    snap = copy.deepcopy(load_fixture("edge_cases"))
+    # Contract missing both greeks and multiplier -> must count as missing_greeks, not missing_multiplier
+    snap["contracts"] = [
+        {
+            "code": "TEST.ETF261208C100000",
+            "type": "CALL",
+            "strike": 100.0,
+            "expiry": "2026-12-08",
+            "oi": 500,
+            "multiplier": None,
+            "gamma": 0.0,
+            "delta": 0.0,
+            "iv_pct": 0.0,
+            "quote_time_utc": "2026-12-04T21:00:00Z",
+        }
+    ]
+    res = compute(snap)
+    q = res["quality"]
+    assert q["missing_greeks"] == 1
+    assert q["missing_greeks_oi"] == 500
+    assert q["missing_multiplier"] == 0
+    assert q["coverage_oi"] == 0.0
+
+
+def test_oi_zero_contract_contributions_and_counters():
+    snap = copy.deepcopy(load_fixture("edge_cases"))
+    snap["contracts"] = [
+        {
+            "code": "TEST.ETF261208C100000",
+            "type": "CALL",
+            "strike": 100.0,
+            "expiry": "2026-12-08",
+            "oi": 0,
+            "multiplier": 100,
+            "gamma": 0.0,
+            "delta": None,
+            "iv_pct": None,
+            "quote_time_utc": "2026-12-04T21:00:00Z",
+        },
+        {
+            "code": "TEST.ETF261208P105000",
+            "type": "PUT",
+            "strike": 105.0,
+            "expiry": "2026-12-08",
+            "oi": 0,
+            "multiplier": 100,
+            "gamma": 0.02,
+            "delta": 0.0,
+            "iv_pct": 20.0,
+            "quote_time_utc": "2026-12-04T21:00:00Z",
+        },
+    ]
+    res = compute(snap)
+    strikes = {row["K"]: row for row in res["expirations"][0]["strikes"]}
+
+    # Strike 100: OI=0, delta=None, iv=None -> GEX=0, DEX=0 (not None), VEX/CEX=None
+    assert strikes[100.0]["gex"] == 0.0
+    assert strikes[100.0]["dex"] == 0.0
+    assert strikes[100.0]["vex"] is None
+    assert strikes[100.0]["cex"] is None
+
+    # Strike 105: OI=0, iv=20 -> GEX=0, DEX=0, VEX=0, CEX=0
+    assert strikes[105.0]["gex"] == 0.0
+    assert strikes[105.0]["dex"] == 0.0
+    assert strikes[105.0]["vex"] == 0.0
+    assert strikes[105.0]["cex"] == 0.0
+
+    q = res["quality"]
+    assert q["missing_greeks"] == 0
+    assert q["missing_delta"] == 0
+    assert q["missing_iv"] == 1

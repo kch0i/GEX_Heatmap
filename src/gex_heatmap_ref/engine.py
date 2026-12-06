@@ -1,6 +1,6 @@
 """Independent pure-Python reference implementation of the GEX calculation core.
 
-Implements docs/spec/gex.md v0.2.2 without reading system clocks or external services.
+Implements docs/spec/gex.md v0.2.3 without reading system clocks or external services.
 """
 from __future__ import annotations
 
@@ -9,11 +9,13 @@ from datetime import date, datetime, timezone
 import math
 import statistics
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .bs import bs_charm, bs_delta, bs_gamma, bs_vanna
 
 SECONDS_PER_YEAR = 365.0 * 24.0 * 3600.0
 ZERO_REL_TOL = 1e-9
+_NY_TZ = ZoneInfo("America/New_York")
 
 
 def _parse_utc(ts: str) -> datetime:
@@ -185,6 +187,20 @@ def _aggregate_contracts_view(
             }
         )
 
+    if not strike_rows:
+        return {
+            "strikes": [],
+            "gex_total": None,
+            "dex_total": None,
+            "vex_total": None,
+            "cex_total": None,
+            "call_wall": None,
+            "put_wall": None,
+            "gamma_flip": None,
+            "gamma_flip_all": [],
+            "regime": None,
+        }
+
     gex_total = sum(row["gex"] for row in strike_rows)
 
     dex_vals = [row["dex"] for row in strike_rows if row["dex"] is not None]
@@ -270,7 +286,7 @@ def compute(snapshot: dict[str, Any]) -> dict[str, Any]:
 
     as_of_utc_str = snapshot["as_of_utc"]
     as_of_utc = _parse_utc(as_of_utc_str)
-    as_of_date = as_of_utc.date()
+    as_of_ny_date = as_of_utc.astimezone(_NY_TZ).date()
 
     expiry_close_map: dict[str, str] = snapshot["expiry_close_utc"]
     expiry_close_dt: dict[str, datetime] = {
@@ -323,7 +339,21 @@ def compute(snapshot: dict[str, Any]) -> dict[str, Any]:
             continue
         oi = int(oi_raw)
 
-        # 3. Multiplier check (spec 4)
+        gamma_raw = raw.get("gamma")
+        delta_raw = raw.get("delta")
+        iv_pct_raw = raw.get("iv_pct")
+
+        has_gamma = _is_finite_number(gamma_raw) and float(gamma_raw) > 0.0
+        has_iv = _is_finite_number(iv_pct_raw) and float(iv_pct_raw) > 0.0
+        has_delta = _is_finite_number(delta_raw) and float(delta_raw) != 0.0
+
+        # 3. Missing Greeks check (spec 4: before multiplier check)
+        if oi > 0 and not has_gamma and not has_iv:
+            missing_greeks += 1
+            missing_greeks_oi += oi
+            continue
+
+        # 4. Multiplier check (spec 4)
         mult_raw = raw.get("multiplier")
         if not _is_finite_number(mult_raw) or mult_raw <= 0:
             missing_multiplier += 1
@@ -333,20 +363,6 @@ def compute(snapshot: dict[str, Any]) -> dict[str, Any]:
         opt_type = raw["type"]
         sign = _option_sign(opt_type)
         strike = float(raw["strike"])
-
-        gamma_raw = raw.get("gamma")
-        delta_raw = raw.get("delta")
-        iv_pct_raw = raw.get("iv_pct")
-
-        has_gamma = _is_finite_number(gamma_raw) and float(gamma_raw) > 0.0
-        has_iv = _is_finite_number(iv_pct_raw) and float(iv_pct_raw) > 0.0
-        has_delta = _is_finite_number(delta_raw) and float(delta_raw) != 0.0
-
-        # 4. Missing Greeks check (spec 4)
-        if oi > 0 and not has_gamma and not has_iv:
-            missing_greeks += 1
-            missing_greeks_oi += oi
-            continue
 
         # Contract is included from this point on
         included_oi_total += oi
@@ -385,6 +401,9 @@ def compute(snapshot: dict[str, Any]) -> dict[str, Any]:
         elif sigma is not None:
             delta_used = bs_delta(opt_type, spot, strike, T, r, q, sigma)
             recomputed_delta += 1
+        elif oi == 0:
+            # Spec 4: OI=0 contributes 0 to DEX (never null) and is not counted in missing_delta
+            delta_used = 0.0
         else:
             delta_used = None
             missing_delta += 1
@@ -411,7 +430,7 @@ def compute(snapshot: dict[str, Any]) -> dict[str, Any]:
     expirations_out: list[dict[str, Any]] = []
     for expiry in valid_expiries:
         view = _aggregate_contracts_view(included_by_expiry[expiry], spot, r, q)
-        dte_calendar = (date.fromisoformat(expiry) - as_of_date).days
+        dte_calendar = (date.fromisoformat(expiry) - as_of_ny_date).days
         expirations_out.append(
             {
                 "expiry": expiry,

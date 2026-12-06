@@ -1,0 +1,73 @@
+{
+  "schema": "chain_snapshot_v1",
+  "symbol": "TEST.ETF",
+  "as_of_utc": "2026-12-04T21:00:00Z",
+  "spot": 100.0,
+  "spot_time_utc": "2026-12-04T21:00:00Z",
+  "fetch_started_utc": "2026-12-04T21:00:00Z",
+  "fetch_finished_utc": "2026-12-04T21:00:00Z",
+  "quote_delay": "unknown",
+  "expiry_close_utc": {
+    "2026-12-07": "2026-12-07T21:00:00Z"
+  },
+  "params": {
+    "r": 0.04,
+    "q": 0.01,
+    "sweep_range": 0.1,
+    "sweep_step": 0.0025,
+    "T_floor_seconds": 3600,
+    "coverage_warn": 0.95,
+    "aggregate_first_n": 5,
+    "stale_after_seconds": 345600
+  },
+  "contracts": [
+    {
+      "code": "TEST.ETF261207P090000",
+      "type": "PUT",
+      "strike": 90.0,
+      "expiry": "2026-12-07",
+      "oi": 800,
+      "multiplier": 100,
+      "gamma": 0.05,
+      "delta": -0.1,
+      "iv_pct": 20.0,
+      "quote_time_utc": "2026-12-04T21:00:00Z"
+    },
+    {
+      "code": "TEST.ETF261207P095000",
+      "type": "PUT",
+      "strike": 95.0,
+      "expiry": "2026-12-07",
+      "oi": 1200,
+      "multiplier": 100,
+      "gamma": 0.05,
+      "delta": -0.25,
+      "iv_pct": 20.0,
+      "quote_time_utc": "2026-12-04T21:00:00Z"
+    },
+    {
+      "code": "TEST.ETF261207C100000",
+      "type": "CALL",
+      "strike": 100.0,
+      "expiry": "2026-12-07",
+      "oi": 2000,
+      "multiplier": 100,
+      "gamma": 0.05,
+      "delta": 0.5,
+      "iv_pct": 20.0,
+      "quote_time_utc": "2026-12-04T21:00:00Z"
+    },
+    {
+      "code": "TEST.ETF261207C105000",
+      "type": "CALL",
+      "strike": 105.0,
+      "expiry": "2026-12-07",
+      "oi": 400,
+      "multiplier": 100,
+      "gamma": 0.05,
+      "delta": 0.25,
+      "iv_pct": 20.0,
+      "quote_time_utc": "2026-12-04T21:00:00Z"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+"""Self-checks for the test data itself (no calculation core involved)."""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from conftest import EXPECTED, FIXTURES, TESTS, VECTORS, fixture_names, load_expected, load_fixture
+
+REQUIRED_FIXTURES = {
+    "basic_two_expiries", "no_flip", "multi_flip", "zero_on_strike", "missing_data",
+    "expired_and_0dte", "zero_gamma_sweep", "aggregate_first_n",
+}
+CONTRACT_KEYS = {"code", "type", "strike", "expiry", "oi", "multiplier", "gamma", "delta", "iv_pct", "quote_time_utc"}
+
+
+def test_required_fixtures_present():
+    assert REQUIRED_FIXTURES <= set(fixture_names())
+    for name in REQUIRED_FIXTURES:
+        assert (EXPECTED / f"{name}.json").exists(), name
+
+
+@pytest.mark.parametrize("name", sorted(REQUIRED_FIXTURES))
+def test_fixture_shape(name):
+    snap = load_fixture(name)
+    assert snap["schema"] == "chain_snapshot_v1"
+    for c in snap["contracts"]:
+        assert set(c) == CONTRACT_KEYS, c["code"]  # missing values are null, never omitted
+        assert c["expiry"] in snap["expiry_close_utc"]
+    exp = load_expected(name)
+    assert exp["schema"] == "gex_expected_v1" and exp["fixture"] == name
+    assert {"expirations", "aggregate", "quality"} <= set(exp)
+
+
+def test_regeneration_is_identical(tmp_path: Path):
+    subprocess.run([sys.executable, str(VECTORS / "generate.py"), str(tmp_path)], check=True)
+    produced = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*.json"))
+    committed = sorted(p.relative_to(TESTS) for p in list(VECTORS.glob("*.json")) + list(FIXTURES.rglob("*.json")))
+    assert produced == committed
+    for rel in produced:
+        assert (tmp_path / rel).read_bytes() == (TESTS / rel).read_bytes(), str(rel)

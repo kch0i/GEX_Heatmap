@@ -17,6 +17,23 @@
 - OpenD 只监听 `127.0.0.1`，程序只登录行情，**永远不解锁交易、不下单**。
 - 只做计算和展示。**本工具不提供任何投资建议或买卖信号。**
 
+## 开发：跑测试
+
+需要 Python 3.11 以上。
+
+```bash
+python -m venv .venv
+. .venv/bin/activate
+pip install -e ".[dev]"
+python -m pytest
+```
+
+测试只用 `tests/` 里的合成数据，不会连接 OpenD 或任何网络服务。测试向量和标准答案都可以重新生成：
+
+```bash
+python tests/vectors/generate.py
+```
+
 ## 许可证
 
 [MIT](LICENSE)

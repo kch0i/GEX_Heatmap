@@ -1,0 +1,240 @@
+{
+  "schema": "gex_expected_v1",
+  "fixture": "aggregate_first_n",
+  "tolerance": {
+    "money_rel": 1e-09,
+    "money_abs": 1e-06,
+    "vex_cex_rel": 1e-05,
+    "vex_cex_abs": 0.001,
+    "price_abs": 1e-09,
+    "zero_gamma_abs": "0.01 * spot * sweep_step",
+    "ratio_abs": 1e-12
+  },
+  "expirations": [
+    {
+      "expiry": "2026-12-07",
+      "strikes": [
+        {
+          "K": 100.0,
+          "gex": 100000.0,
+          "gex_call": 100000.0,
+          "gex_put": 0.0,
+          "dex": 1000000.0,
+          "vex": -180.7786065843864,
+          "cex": -2985.0863125790993,
+          "oi_call": 200,
+          "oi_put": 0
+        }
+      ],
+      "gex_total": 100000.0,
+      "dex_total": 1000000.0,
+      "vex_total": -180.7786065843864,
+      "cex_total": -2985.0863125790993,
+      "call_wall": 100.0,
+      "put_wall": null,
+      "gamma_flip": null,
+      "gamma_flip_all": [],
+      "regime": "positive"
+    },
+    {
+      "expiry": "2026-12-08",
+      "strikes": [
+        {
+          "K": 100.0,
+          "gex": 200000.0,
+          "gex_call": 200000.0,
+          "gex_put": 0.0,
+          "dex": 2000000.0,
+          "vex": -417.44312928582167,
+          "cex": -5162.106508915798,
+          "oi_call": 400,
+          "oi_put": 0
+        }
+      ],
+      "gex_total": 200000.0,
+      "dex_total": 2000000.0,
+      "vex_total": -417.44312928582167,
+      "cex_total": -5162.106508915798,
+      "call_wall": 100.0,
+      "put_wall": null,
+      "gamma_flip": null,
+      "gamma_flip_all": [],
+      "regime": "positive"
+    },
+    {
+      "expiry": "2026-12-09",
+      "strikes": [
+        {
+          "K": 100.0,
+          "gex": 300000.0,
+          "gex_call": 300000.0,
+          "gex_put": 0.0,
+          "dex": 3000000.0,
+          "vex": -699.9942968599627,
+          "cex": -6915.843905552776,
+          "oi_call": 600,
+          "oi_put": 0
+        }
+      ],
+      "gex_total": 300000.0,
+      "dex_total": 3000000.0,
+      "vex_total": -699.9942968599627,
+      "cex_total": -6915.843905552776,
+      "call_wall": 100.0,
+      "put_wall": null,
+      "gamma_flip": null,
+      "gamma_flip_all": [],
+      "regime": "positive"
+    },
+    {
+      "expiry": "2026-12-10",
+      "strikes": [
+        {
+          "K": 100.0,
+          "gex": 250000.0,
+          "gex_call": 250000.0,
+          "gex_put": 0.0,
+          "dex": 2500000.0,
+          "vex": -638.9322321220802,
+          "cex": -5254.202123383678,
+          "oi_call": 500,
+          "oi_put": 0
+        }
+      ],
+      "gex_total": 250000.0,
+      "dex_total": 2500000.0,
+      "vex_total": -638.9322321220802,
+      "cex_total": -5254.202123383678,
+      "call_wall": 100.0,
+      "put_wall": null,
+      "gamma_flip": null,
+      "gamma_flip_all": [],
+      "regime": "positive"
+    },
+    {
+      "expiry": "2026-12-11",
+      "strikes": [
+        {
+          "K": 100.0,
+          "gex": 350000.0,
+          "gex_call": 350000.0,
+          "gex_put": 0.0,
+          "dex": 3500000.0,
+          "vex": -966.0667766309139,
+          "cex": -6801.956937141362,
+          "oi_call": 700,
+          "oi_put": 0
+        }
+      ],
+      "gex_total": 350000.0,
+      "dex_total": 3500000.0,
+      "vex_total": -966.0667766309139,
+      "cex_total": -6801.956937141362,
+      "call_wall": 100.0,
+      "put_wall": null,
+      "gamma_flip": null,
+      "gamma_flip_all": [],
+      "regime": "positive"
+    },
+    {
+      "expiry": "2026-12-14",
+      "strikes": [
+        {
+          "K": 100.0,
+          "gex": 150000.0,
+          "gex_call": 150000.0,
+          "gex_put": 0.0,
+          "dex": 1500000.0,
+          "vex": -494.69110074973344,
+          "cex": -2431.0147083705933,
+          "oi_call": 300,
+          "oi_put": 0
+        }
+      ],
+      "gex_total": 150000.0,
+      "dex_total": 1500000.0,
+      "vex_total": -494.69110074973344,
+      "cex_total": -2431.0147083705933,
+      "call_wall": 100.0,
+      "put_wall": null,
+      "gamma_flip": null,
+      "gamma_flip_all": [],
+      "regime": "positive"
+    },
+    {
+      "expiry": "2026-12-18",
+      "strikes": [
+        {
+          "K": 100.0,
+          "gex": 50000.0,
+          "gex_call": 50000.0,
+          "gex_put": 0.0,
+          "dex": 500000.0,
+          "vex": -195.02062140186464,
+          "cex": -682.2740922626406,
+          "oi_call": 100,
+          "oi_put": 0
+        }
+      ],
+      "gex_total": 50000.0,
+      "dex_total": 500000.0,
+      "vex_total": -195.02062140186464,
+      "cex_total": -682.2740922626406,
+      "call_wall": 100.0,
+      "put_wall": null,
+      "gamma_flip": null,
+      "gamma_flip_all": [],
+      "regime": "positive"
+    }
+  ],
+  "aggregate": {
+    "expiries": [
+      "2026-12-07",
+      "2026-12-08",
+      "2026-12-09",
+      "2026-12-10",
+      "2026-12-11"
+    ],
+    "strikes": [
+      {
+        "K": 100.0,
+        "gex": 1200000.0,
+        "gex_call": 1200000.0,
+        "gex_put": 0.0,
+        "dex": 12000000.0,
+        "vex": -2903.215041483165,
+        "cex": -27119.19578757271,
+        "oi_call": 2400,
+        "oi_put": 0
+      }
+    ],
+    "gex_total": 1200000.0,
+    "dex_total": 12000000.0,
+    "vex_total": -2903.215041483165,
+    "cex_total": -27119.19578757271,
+    "call_wall": 100.0,
+    "put_wall": null,
+    "gamma_flip": null,
+    "gamma_flip_all": [],
+    "regime": "positive",
+    "zero_gamma": null,
+    "zero_gamma_edge_signs": [
+      1,
+      1
+    ]
+  },
+  "quality": {
+    "contracts_total": 7,
+    "excluded_expired": 0,
+    "missing_oi": 0,
+    "missing_greeks": 0,
+    "missing_greeks_oi": 0,
+    "missing_iv": 0,
+    "recomputed_gamma": 0,
+    "recomputed_delta": 0,
+    "missing_multiplier": 0,
+    "stale_quotes": 0,
+    "coverage_oi": 1.0,
+    "gamma_src_vs_bs_median_rel_diff": 2.109470102982076
+  }
+}

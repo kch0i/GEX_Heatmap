@@ -1,0 +1,175 @@
+{
+  "schema": "gex_expected_v1",
+  "fixture": "missing_data",
+  "tolerance": {
+    "money_rel": 1e-09,
+    "money_abs": 1e-06,
+    "vex_cex_rel": 1e-05,
+    "vex_cex_abs": 0.001,
+    "price_abs": 1e-09,
+    "zero_gamma_abs": "0.01 * spot * sweep_step",
+    "ratio_abs": 1e-12
+  },
+  "expirations": [
+    {
+      "expiry": "2026-12-07",
+      "strikes": [
+        {
+          "K": 90.0,
+          "gex": -110000.0,
+          "gex_call": 10000.0,
+          "gex_put": -120000.0,
+          "dex": 900292.7402413097,
+          "vex": 155.81934247299287,
+          "cex": -748.0504847732813,
+          "oi_call": 100,
+          "oi_put": 600
+        },
+        {
+          "K": 95.0,
+          "gex": 90000.0,
+          "gex_call": 90000.0,
+          "gex_put": 0.0,
+          "dex": 2100000.0,
+          "vex": -1392.5306714216804,
+          "cex": 4219.637283475741,
+          "oi_call": 300,
+          "oi_put": 0
+        },
+        {
+          "K": 100.0,
+          "gex": 500000.0,
+          "gex_call": 500000.0,
+          "gex_put": 0.0,
+          "dex": 5000000.0,
+          "vex": -903.8930329219319,
+          "cex": -14925.431562895496,
+          "oi_call": 1000,
+          "oi_put": 0
+        },
+        {
+          "K": 105.0,
+          "gex": 145548.56867644397,
+          "gex_call": 145548.56867644397,
+          "gex_put": 0.0,
+          "dex": 2400000.0,
+          "vex": 28411.33545249952,
+          "cex": -119573.22371599262,
+          "oi_call": 800,
+          "oi_put": 0
+        },
+        {
+          "K": 110.0,
+          "gex": 40000.0,
+          "gex_call": 40000.0,
+          "gex_put": 0.0,
+          "dex": 400000.0,
+          "vex": null,
+          "cex": null,
+          "oi_call": 400,
+          "oi_put": 0
+        }
+      ],
+      "gex_total": 665548.568676444,
+      "dex_total": 10800292.74024131,
+      "vex_total": 26270.7310906289,
+      "cex_total": -131027.06848018566,
+      "call_wall": 100.0,
+      "put_wall": 90.0,
+      "gamma_flip": 95.2,
+      "gamma_flip_all": [
+        95.2
+      ],
+      "regime": "positive"
+    }
+  ],
+  "aggregate": {
+    "expiries": [
+      "2026-12-07"
+    ],
+    "strikes": [
+      {
+        "K": 90.0,
+        "gex": -110000.0,
+        "gex_call": 10000.0,
+        "gex_put": -120000.0,
+        "dex": 900292.7402413097,
+        "vex": 155.81934247299287,
+        "cex": -748.0504847732813,
+        "oi_call": 100,
+        "oi_put": 600
+      },
+      {
+        "K": 95.0,
+        "gex": 90000.0,
+        "gex_call": 90000.0,
+        "gex_put": 0.0,
+        "dex": 2100000.0,
+        "vex": -1392.5306714216804,
+        "cex": 4219.637283475741,
+        "oi_call": 300,
+        "oi_put": 0
+      },
+      {
+        "K": 100.0,
+        "gex": 500000.0,
+        "gex_call": 500000.0,
+        "gex_put": 0.0,
+        "dex": 5000000.0,
+        "vex": -903.8930329219319,
+        "cex": -14925.431562895496,
+        "oi_call": 1000,
+        "oi_put": 0
+      },
+      {
+        "K": 105.0,
+        "gex": 145548.56867644397,
+        "gex_call": 145548.56867644397,
+        "gex_put": 0.0,
+        "dex": 2400000.0,
+        "vex": 28411.33545249952,
+        "cex": -119573.22371599262,
+        "oi_call": 800,
+        "oi_put": 0
+      },
+      {
+        "K": 110.0,
+        "gex": 40000.0,
+        "gex_call": 40000.0,
+        "gex_put": 0.0,
+        "dex": 400000.0,
+        "vex": null,
+        "cex": null,
+        "oi_call": 400,
+        "oi_put": 0
+      }
+    ],
+    "gex_total": 665548.568676444,
+    "dex_total": 10800292.74024131,
+    "vex_total": 26270.7310906289,
+    "cex_total": -131027.06848018566,
+    "call_wall": 100.0,
+    "put_wall": 90.0,
+    "gamma_flip": 95.2,
+    "gamma_flip_all": [
+      95.2
+    ],
+    "regime": "positive",
+    "zero_gamma": 93.11113506825026,
+    "zero_gamma_edge_signs": null
+  },
+  "quality": {
+    "contracts_total": 10,
+    "excluded_expired": 0,
+    "missing_oi": 1,
+    "missing_greeks": 1,
+    "missing_greeks_oi": 500,
+    "missing_iv": 1,
+    "recomputed_gamma": 1,
+    "recomputed_delta": 1,
+    "missing_multiplier": 1,
+    "stale_quotes": 2,
+    "coverage_oi": 0.8648648648648649,
+    "gamma_src_vs_bs_median_rel_diff": 0.998148684714133
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "schema": "gex_arith_vectors_v1",
+  "formula": "gex = s*gamma*oi*multiplier*spot^2*0.01; dex = s*delta*oi*multiplier*spot; s = +1 call, -1 put",
+  "tolerance": {
+    "rel": 1e-12,
+    "abs": 1e-09
+  },
+  "records": [
+    {
+      "type": "CALL",
+      "gamma": 0.05,
+      "delta": 0.5,
+      "oi": 1000,
+      "multiplier": 100,
+      "spot": 100.0,
+      "gex": 500000.0,
+      "dex": 5000000.0
+    },
+    {
+      "type": "PUT",
+      "gamma": 0.05,
+      "delta": -0.5,
+      "oi": 1000,
+      "multiplier": 100,
+      "spot": 100.0,
+      "gex": -500000.0,
+      "dex": 5000000.0
+    },
+    {
+      "type": "CALL",
+      "gamma": 0.02,
+      "delta": 0.3,
+      "oi": 250,
+      "multiplier": 10,
+      "spot": 450.5,
+      "gex": 101475.125,
+      "dex": 337875.0
+    },
+    {
+      "type": "PUT",
+      "gamma": 0.001,
+      "delta": -0.9,
+      "oi": 3,
+      "multiplier": 100,
+      "spot": 728.08,
+      "gex": -1590.3014592000002,
+      "dex": 196581.6
+    },
+    {
+      "type": "CALL",
+      "gamma": 0.0,
+      "delta": 0.0,
+      "oi": 0,
+      "multiplier": 100,
+      "spot": 100.0,
+      "gex": 0.0,
+      "dex": 0.0
+    }
+  ]
+}

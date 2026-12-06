@@ -284,6 +284,10 @@ def compute(snapshot: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"Invalid or missing spot price: {spot_raw!r}")
     spot = float(spot_raw)
 
+    data_source = snapshot.get("data_source", "futu_opend")
+    if data_source not in ("futu_opend", "synthetic"):
+        raise ValueError(f"Unknown data_source: {data_source!r}")
+
     as_of_utc_str = snapshot["as_of_utc"]
     as_of_utc = _parse_utc(as_of_utc_str)
     as_of_ny_date = as_of_utc.astimezone(_NY_TZ).date()
@@ -470,7 +474,7 @@ def compute(snapshot: dict[str, Any]) -> dict[str, Any]:
         "fetch_started_utc": snapshot["fetch_started_utc"],
         "fetch_finished_utc": snapshot["fetch_finished_utc"],
         "computed_at_utc": as_of_utc_str,
-        "data_source": "futu_opend",
+        "data_source": data_source,
         "quote_delay": snapshot["quote_delay"],
         "params": {
             "r": r,

@@ -47,6 +47,9 @@ def compute(snapshot: dict) -> dict:
         raise ValueError("T_floor_seconds and sweep_step must be positive")
     if not 0 <= params["sweep_range"] < 1:
         raise ValueError("sweep_range must be in [0, 1)")
+    data_source = snapshot.get("data_source", "futu_opend")
+    if data_source not in ("futu_opend", "synthetic"):
+        raise ValueError("data_source must be futu_opend or synthetic")
     first_n = params["aggregate_first_n"]
     if type(first_n) is not int or first_n < 0:
         raise ValueError("aggregate_first_n must be a nonnegative integer")
@@ -105,7 +108,7 @@ def compute(snapshot: dict) -> dict:
             for key in ("symbol", "spot", "spot_time_utc", "fetch_started_utc", "fetch_finished_utc", "quote_delay")
         },
         "computed_at_utc": snapshot["as_of_utc"],
-        "data_source": "futu_opend",
+        "data_source": data_source,
         "params": {
             "r": params["r"],
             "q": params["q"],

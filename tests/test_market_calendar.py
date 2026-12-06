@@ -1,0 +1,27 @@
+"""Expected closes are from the published NYSE 2026-2027 holiday and early-close schedule."""
+import pytest
+
+from gex_heatmap.market_calendar import expiry_close_utc, sessions_between
+
+
+@pytest.mark.parametrize(
+    "expiry, close",
+    [
+        ("2026-12-07", "2026-12-07T21:00:00Z"),  # regular day, EST
+        ("2026-07-06", "2026-07-06T20:00:00Z"),  # regular day, EDT
+        ("2026-11-27", "2026-11-27T18:00:00Z"),  # day after Thanksgiving, 13:00 ET early close
+        ("2026-12-24", "2026-12-24T18:00:00Z"),  # Christmas Eve, 13:00 ET early close
+    ],
+)
+def test_expiry_close(expiry, close):
+    assert expiry_close_utc(expiry) == close
+
+
+@pytest.mark.parametrize("day", ["2026-12-05", "2026-12-25", "2027-06-18"])
+def test_non_session_raises(day):
+    with pytest.raises(ValueError):
+        expiry_close_utc(day)
+
+
+def test_sessions_between_skips_weekend_and_holiday():
+    assert sessions_between("2026-12-24", "2026-12-29") == ["2026-12-24", "2026-12-28", "2026-12-29"]

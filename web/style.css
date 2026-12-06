@@ -1,0 +1,165 @@
+:root {
+  color-scheme: light dark;
+  --page: #f3f5f8;
+  --panel: #fff;
+  --text: #19273a;
+  --muted: #4f6075;
+  --line: #dbe3ec;
+  --soft: #f4f7fa;
+  --accent: #2355a2;
+  --positive: #12745c;
+  --negative: #b74049;
+  --warn-bg: #fff2d5;
+  --warn-text: #624106;
+  --spot: #255bbc;
+  --call: #6e429e;
+  --put: #96520e;
+  --flip: #007687;
+  --zero: #506277;
+  font: 14px/1.5 system-ui, "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #111925;
+    --panel: #182332;
+    --text: #eef3fb;
+    --muted: #aebcd0;
+    --line: #354357;
+    --soft: #202d3e;
+    --accent: #a9c8ff;
+    --positive: #55c8a0;
+    --negative: #ff8791;
+    --warn-bg: #3c301b;
+    --warn-text: #ffde96;
+    --spot: #8bb5ff;
+    --call: #d1abff;
+    --put: #f3b478;
+    --flip: #7ad5e3;
+    --zero: #b4c4da;
+  }
+}
+:root[data-palette="reversed"] .pos { --sign-color: var(--negative); }
+:root[data-palette="reversed"] .neg { --sign-color: var(--positive); }
+.pos { --sign-color: var(--positive); }
+.neg { --sign-color: var(--negative); }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--page); color: var(--text); }
+main { max-width: 1536px; margin: auto; padding: 22px 28px 32px; }
+.sample-banner {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  padding: 7px 16px;
+  text-align: center;
+  font-weight: 700;
+  border-bottom: 1px solid color-mix(in srgb, var(--warn-text) 22%, transparent);
+}
+.masthead, .panel-head, .controls { display: flex; align-items: center; gap: 12px; }
+.masthead, .panel-head { justify-content: space-between; flex-wrap: wrap; }
+.masthead { margin-bottom: 16px; }
+h1, h2, p, dl, dd { margin: 0; }
+h1 { font-size: 26px; line-height: 1.2; margin-bottom: 6px; }
+h2 { font-size: 16px; }
+.meta, .chart-info, dt, .legend { color: var(--muted); font-size: 12px; }
+.controls { flex-wrap: wrap; }
+.controls label { display: grid; gap: 3px; font-size: 12px; color: var(--muted); }
+select {
+  max-width: 100%;
+  min-height: 35px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.panel {
+  min-width: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 13px 15px;
+}
+.panel-head { margin-bottom: 10px; gap: 4px 12px; }
+.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(116px, 1fr)); gap: 6px; }
+.metrics > div { min-width: 0; padding: 8px 10px; background: var(--soft); border-radius: 6px; }
+.metrics dd { font-size: 19px; font-weight: 650; color: var(--sign-color, var(--text)); }
+.charts { display: grid; grid-template-columns: minmax(0, 0.96fr) minmax(0, 1.04fr); gap: 12px; margin: 12px 0; }
+.chart-head { min-height: 41px; align-items: flex-start; }
+.chart-info { min-height: 24px; }
+#bar-axis svg, #bars svg { display: block; width: 100%; }
+.plot-scroll {
+  overflow: auto;
+  scrollbar-gutter: stable;
+  max-height: 405px;
+  border-block: 1px solid var(--line);
+  overscroll-behavior: contain;
+}
+#bar-axis { scrollbar-gutter: stable; overflow-y: auto; }
+svg text { fill: var(--muted); font-family: inherit; }
+.axis-line { stroke: var(--line); stroke-width: 1; }
+.zero-line { stroke: var(--muted); stroke-width: 1; }
+.band { fill: var(--soft); }
+.bar { fill: var(--sign-color); }
+.heat-cell { fill: var(--sign-color); fill-opacity: var(--strength); }
+.heat-empty { fill: var(--soft); }
+.heat-label-background { fill: var(--panel); }
+.heat-sign { fill: var(--text); pointer-events: none; }
+.heat-heading { display: grid; position: sticky; top: 0; z-index: 1; background: var(--panel); color: var(--muted); font-size: 11px; }
+.heat-heading span { text-align: center; padding: 3px 0; border-bottom: 1px solid var(--line); }
+.heat-heading span:first-child { position: sticky; left: 0; background: var(--panel); }
+.plot-scroll svg { display: block; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; min-height: 18px; }
+.legend span { white-space: nowrap; }
+.legend i { display: inline-block; width: 16px; margin-right: 4px; vertical-align: middle; }
+.legend .pos, .legend .neg, .heat-scale .pos, .heat-scale .neg { color: var(--sign-color); }
+.mark { stroke: var(--mark-color); stroke-width: 1.3; }
+.legend .mark { border-top: 2px solid var(--mark-color); }
+.legend .mark:not(.spot) { border-top-style: dashed; }
+.spot { --mark-color: var(--spot); }
+.call { --mark-color: var(--call); stroke-dasharray: 7 3; }
+.put { --mark-color: var(--put); stroke-dasharray: 2 2; }
+.flip { --mark-color: var(--flip); stroke-dasharray: 8 2 2 2; }
+.zero { --mark-color: var(--zero); stroke-dasharray: 4 4; }
+.notice { margin-bottom: 8px; padding: 5px 9px; background: var(--warn-bg); color: var(--warn-text); border-radius: 4px; font-size: 13px; }
+.heat-scale { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px 8px; }
+.quality { margin-bottom: 12px; }
+.quality .metrics dd { font-size: 17px; }
+.notes ul { margin: 6px 0 0; padding-inline-start: 22px; color: var(--muted); }
+.notes li + li { margin-top: 3px; }
+#status:empty { display: none; }
+#status { margin-bottom: 12px; color: var(--muted); }
+#tooltip {
+  position: fixed;
+  z-index: 4;
+  max-width: min(320px, calc(100vw - 16px));
+  pointer-events: none;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  box-shadow: 0 3px 12px #0002;
+  white-space: pre-line;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+}
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-width: 850px) {
+  .charts { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 540px) {
+  main { padding: 14px 10px 20px; }
+  .panel { padding: 10px; }
+  .controls { gap: 7px; width: 100%; }
+  .controls label { flex: 1 1 auto; min-width: 0; }
+  .controls select { width: 100%; font-size: 12px; }
+  .metrics { grid-template-columns: repeat(auto-fit, minmax(95px, 1fr)); }
+  .metrics dd { font-size: 17px; }
+  .plot-scroll { max-height: 330px; }
+  .notes { font-size: 13px; }
+}

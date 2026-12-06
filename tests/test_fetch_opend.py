@@ -61,7 +61,14 @@ class FakeQuoteClient:
         self.chain_calls.append((code, start, end))
         if self.fail_on == "chain":
             return RET_ERROR, "simulated chain error"
-        return RET_OK, self.chains.get(start or "", pd.DataFrame(columns=["code", "strike_time"]))
+        parts = [
+            df
+            for exp, df in sorted(self.chains.items())
+            if (start is None or exp >= start) and (end is None or exp <= end)
+        ]
+        if not parts:
+            return RET_OK, pd.DataFrame(columns=["code", "strike_time", "option_type", "strike_price"])
+        return RET_OK, pd.concat(parts, ignore_index=True)
 
     def get_market_snapshot(self, code_list: list[str]):
         if len(code_list) == 1 and code_list[0] not in self.snapshots:
@@ -90,13 +97,28 @@ def _basic_fake_client() -> FakeQuoteClient:
     chains = {
         "2026-12-07": pd.DataFrame(
             [
-                {"code": "US.SPY261207C500000", "strike_time": "2026-12-07"},
-                {"code": "US.SPY261207P500000", "strike_time": "2026-12-07"},
+                {
+                    "code": "US.SPY261207C500000",
+                    "strike_time": "2026-12-07",
+                    "option_type": "CALL",
+                    "strike_price": 500.0,
+                },
+                {
+                    "code": "US.SPY261207P500000",
+                    "strike_time": "2026-12-07",
+                    "option_type": "PUT",
+                    "strike_price": 500.0,
+                },
             ]
         ),
         "2026-12-11": pd.DataFrame(
             [
-                {"code": "US.SPY261211C505000", "strike_time": "2026-12-11"},
+                {
+                    "code": "US.SPY261211C505000",
+                    "strike_time": "2026-12-11",
+                    "option_type": "CALL",
+                    "strike_price": 505.0,
+                },
             ]
         ),
     }
@@ -166,7 +188,8 @@ def test_fetch_snapshot_normal_flow_and_compute_integration():
     }
     assert snap["params"]["q"] == 0.012
     assert len(snap["contracts"]) == 3
-    assert sleeps == []  # single batch -> no sleep
+    assert client.chain_calls == [("US.SPY", "2026-12-07", "2026-12-11")]
+    assert sleeps == []  # single chain window & single snapshot batch -> no sleep
 
     # Verify IV stays in percentage (not divided by 100) and timestamps converted to UTC
     by_code = {c["code"]: c for c in snap["contracts"]}
@@ -410,3 +433,97 @@ def test_security_no_trade_api_references_in_fetch_package():
             assert forbidden not in source, (
                 f"Forbidden trade identifier {forbidden!r} found in {py_file}"
             )
+
+
+def test_missing_snapshot_row_falls_back_to_chain_and_computes():
+    client = _basic_fake_client()
+    # Remove one contract from snapshot response while keeping it in the option chain
+    del client.snapshots["US.SPY261207P500000"]
+
+    t = datetime(2026, 12, 4, 21, 10, 0, tzinfo=timezone.utc)
+    snap = fetch_snapshot(client, "US.SPY", clock=_make_clock(t, t), sleep=lambda _: None)
+
+    by_code = {c["code"]: c for c in snap["contracts"]}
+    missing_row = by_code["US.SPY261207P500000"]
+    assert missing_row["type"] == "PUT"
+    assert missing_row["strike"] == 500.0
+    assert missing_row["expiry"] == "2026-12-07"
+    assert missing_row["oi"] is None
+    assert missing_row["multiplier"] is None
+    assert missing_row["gamma"] is None
+    assert missing_row["delta"] is None
+    assert missing_row["iv_pct"] is None
+    assert missing_row["quote_time_utc"] is None
+
+    # Core compute must succeed instead of raising ValueError on missing type
+    result = compute(snap)
+    assert result["schema"] == "gex_result_v1"
+    assert result["quality"]["contracts_total"] == 3
+    assert result["quality"]["missing_oi"] == 1
+
+
+def test_snapshot_type_and_strike_take_precedence_over_chain():
+    client = _basic_fake_client()
+    # Introduce a deliberate mismatch between chain metadata and snapshot values
+    client.chains["2026-12-07"].loc[0, "option_type"] = "PUT"
+    client.chains["2026-12-07"].loc[0, "strike_price"] = 499.0
+
+    t = datetime(2026, 12, 4, 21, 10, 0, tzinfo=timezone.utc)
+    snap = fetch_snapshot(client, "US.SPY", clock=_make_clock(t, t), sleep=lambda _: None)
+
+    by_code = {c["code"]: c for c in snap["contracts"]}
+    c = by_code["US.SPY261207C500000"]
+    assert c["type"] == "CALL"
+    assert c["strike"] == 500.0
+
+
+def test_chain_window_splitting_and_rate_limit_sleep():
+    spot_df = pd.DataFrame(
+        [{"code": "US.SPY", "last_price": 500.0, "update_time": "2026-12-04 16:00:00"}]
+    )
+    # 4 expiries spanning > 29 days -> 2 windows: [12-07..12-18] and [01-15..01-22]
+    exp_df = pd.DataFrame(
+        [
+            {"strike_time": "2026-12-07"},
+            {"strike_time": "2026-12-18"},
+            {"strike_time": "2027-01-15"},
+            {"strike_time": "2027-01-22"},
+        ]
+    )
+    chains = {}
+    snapshots = {}
+    for exp in ("2026-12-07", "2026-12-18", "2027-01-15", "2027-01-22"):
+        code = f"US.SPY{exp.replace('-', '')[2:]}C500000"
+        chains[exp] = pd.DataFrame(
+            [{"code": code, "strike_time": exp, "option_type": "CALL", "strike_price": 500.0}]
+        )
+        snapshots[code] = {
+            "code": code,
+            "option_type": "CALL",
+            "option_strike_price": 500.0,
+            "option_open_interest": 100,
+            "option_contract_multiplier": 100,
+            "option_gamma": 0.02,
+            "option_delta": 0.5,
+            "option_implied_volatility": 18.0,
+            "update_time": "2026-12-04 16:00:00",
+        }
+
+    client = FakeQuoteClient(spot_df=spot_df, exp_df=exp_df, chains=chains, snapshots=snapshots)
+    sleeps: list[float] = []
+    t = datetime(2026, 12, 4, 21, 0, 0, tzinfo=timezone.utc)
+
+    snap = fetch_snapshot(
+        client,
+        "US.SPY",
+        clock=_make_clock(t, t),
+        sleep=sleeps.append,
+        chain_interval=3.1,
+    )
+
+    assert client.chain_calls == [
+        ("US.SPY", "2026-12-07", "2026-12-18"),
+        ("US.SPY", "2027-01-15", "2027-01-22"),
+    ]
+    assert sleeps == [3.1]
+    assert len(snap["contracts"]) == 4

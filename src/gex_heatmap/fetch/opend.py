@@ -5,7 +5,7 @@ Converts OpenD DataFrames into the `chain_snapshot_v1` JSON structure defined in
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import math
 import time
 from typing import Any, Callable, Protocol
@@ -16,6 +16,10 @@ from gex_heatmap.params import snapshot_params
 
 RET_OK = 0
 ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# Futu OpenAPI get_option_chain limits: max 10 requests per 30s, max 30-day date span.
+# Using 29-day delta keeps inclusive span <= 30 calendar days.
+MAX_CHAIN_WINDOW_DAYS = 29
+DEFAULT_CHAIN_INTERVAL = 3.1
 _NY_TZ = ZoneInfo("America/New_York")
 _MISSING_STRINGS = frozenset({"", "N/A", "NA", "NAN", "NULL", "NONE"})
 
@@ -145,6 +149,29 @@ def _df_rows(df: Any) -> list[dict[str, Any]]:
     return [dict(row) for row in df]
 
 
+def _group_expiry_windows(
+    expiries: list[str], *, max_span_days: int = MAX_CHAIN_WINDOW_DAYS
+) -> list[tuple[str, str]]:
+    """Group sorted YYYY-MM-DD expiries into [start, end] windows within Futu's 30-day span limit."""
+    if not expiries:
+        return []
+    windows: list[tuple[str, str]] = []
+    win_start = expiries[0]
+    win_end = expiries[0]
+    start_dt = date.fromisoformat(win_start)
+    for exp in expiries[1:]:
+        exp_dt = date.fromisoformat(exp)
+        if (exp_dt - start_dt).days <= max_span_days:
+            win_end = exp
+        else:
+            windows.append((win_start, win_end))
+            win_start = exp
+            win_end = exp
+            start_dt = exp_dt
+    windows.append((win_start, win_end))
+    return windows
+
+
 def fetch_snapshot(
     client: QuoteClient,
     symbol: str,
@@ -155,6 +182,7 @@ def fetch_snapshot(
     sleep: Callable[[float], None] = time.sleep,
     batch_size: int = 400,
     batch_interval: float = 0.6,
+    chain_interval: float = DEFAULT_CHAIN_INTERVAL,
 ) -> dict[str, Any]:
     """Fetch option chain and snapshots from OpenD and return a `chain_snapshot_v1` dict."""
     if isinstance(max_expiries, bool) or not isinstance(max_expiries, int) or max_expiries < 1:
@@ -163,6 +191,8 @@ def fetch_snapshot(
         raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
     if isinstance(batch_interval, bool) or not isinstance(batch_interval, (int, float)) or batch_interval < 0:
         raise ValueError(f"batch_interval must be non-negative, got {batch_interval!r}")
+    if isinstance(chain_interval, bool) or not isinstance(chain_interval, (int, float)) or chain_interval < 0:
+        raise ValueError(f"chain_interval must be non-negative, got {chain_interval!r}")
 
     resolved_params = dict(params) if params is not None else snapshot_params(symbol)
 
@@ -190,15 +220,19 @@ def fetch_snapshot(
         if not _is_missing(row.get("strike_time"))
     }
     selected_expiries = sorted(raw_expiries)[:max_expiries]
+    selected_expiry_set = set(selected_expiries)
 
-    # 3. Option chain per expiry
-    code_to_expiry: dict[str, str] = {}
+    # 3. Option chain in <=30-day windows (respecting Futu's 10 req/30s and 30-day span limits)
+    chain_meta: dict[str, dict[str, Any]] = {}
     ordered_codes: list[str] = []
-    for expiry in selected_expiries:
-        ret, chain_df = client.get_option_chain(symbol, start=expiry, end=expiry)
+    expiry_windows = _group_expiry_windows(selected_expiries)
+    for win_idx, (win_start, win_end) in enumerate(expiry_windows):
+        if win_idx > 0 and chain_interval > 0:
+            sleep(chain_interval)
+        ret, chain_df = client.get_option_chain(symbol, start=win_start, end=win_end)
         if ret != RET_OK:
             raise FetchError(
-                f"get_option_chain failed for {symbol} expiry {expiry}: ret={ret}"
+                f"get_option_chain failed for {symbol} window {win_start}..{win_end}: ret={ret}"
             )
         for row in _df_rows(chain_df):
             code_raw = row.get("code")
@@ -206,10 +240,18 @@ def fetch_snapshot(
                 continue
             code = str(code_raw).strip()
             row_expiry = row.get("strike_time")
-            resolved_expiry = str(row_expiry).strip() if not _is_missing(row_expiry) else expiry
-            if code not in code_to_expiry:
+            resolved_expiry = (
+                str(row_expiry).strip() if not _is_missing(row_expiry) else win_start
+            )
+            if resolved_expiry not in selected_expiry_set:
+                continue
+            if code not in chain_meta:
                 ordered_codes.append(code)
-            code_to_expiry[code] = resolved_expiry
+            chain_meta[code] = {
+                "expiry": resolved_expiry,
+                "type": _to_option_type(row.get("option_type")),
+                "strike": _to_float(row.get("strike_price")),
+            }
 
     # 4. Batched market snapshots for all option contracts
     snap_by_code: dict[str, dict[str, Any]] = {}
@@ -229,18 +271,21 @@ def fetch_snapshot(
 
     fetch_finished_utc = _format_utc(clock())
 
-    # 5. Build contracts list (preserve all codes; missing fields become None, never 0)
+    # 5. Build contracts list: prefer snapshot type/strike, fallback to chain metadata when missing
     contracts: list[dict[str, Any]] = []
     used_expiries: set[str] = set(selected_expiries)
     for code in ordered_codes:
-        expiry = code_to_expiry[code]
+        meta = chain_meta[code]
+        expiry = meta["expiry"]
         used_expiries.add(expiry)
         row = snap_by_code.get(code, {})
+        snap_type = _to_option_type(row.get("option_type"))
+        snap_strike = _to_float(row.get("option_strike_price"))
         contracts.append(
             {
                 "code": code,
-                "type": _to_option_type(row.get("option_type")),
-                "strike": _to_float(row.get("option_strike_price")),
+                "type": snap_type if snap_type is not None else meta["type"],
+                "strike": snap_strike if snap_strike is not None else meta["strike"],
                 "expiry": expiry,
                 "oi": _to_oi(row.get("option_open_interest")),
                 "multiplier": _to_float(row.get("option_contract_multiplier")),

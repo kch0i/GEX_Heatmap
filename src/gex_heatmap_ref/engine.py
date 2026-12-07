@@ -1,6 +1,6 @@
 """Independent pure-Python reference implementation of the GEX calculation core.
 
-Implements docs/spec/gex.md v0.2.3 without reading system clocks or external services.
+Implements the project GEX specification (v0.2.3) without reading system clocks or external services.
 """
 from __future__ import annotations
 

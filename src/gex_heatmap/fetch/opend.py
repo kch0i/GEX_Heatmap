@@ -1,7 +1,7 @@
 """Read-only option chain and snapshot fetcher using a local OpenD quote connection.
 
 Converts OpenD DataFrames into the `chain_snapshot_v1` JSON structure defined in
-`docs/spec/gex.md` (v0.2.4). Only quote endpoints on localhost are used.
+the project GEX specification (v0.2.4). Only quote endpoints on localhost are used.
 """
 from __future__ import annotations
 

@@ -2,12 +2,14 @@
 set -euo pipefail
 
 # Set or replace the single Basic Auth account for GEX_Heatmap in Caddy.
-# Passwords are read silently via stdin and hashed with caddy (bcrypt);
-# plaintext passwords never appear in shell history, process args, or on disk.
+# Passwords are read silently via stdin (preserving leading/trailing whitespace)
+# and hashed with caddy (bcrypt). If validation or reload fails, the previous
+# auth file (or absence of one) is restored.
 
 AUTH_FILE="${GEX_PASSWD_FILE:-/etc/caddy/auth/gex_heatmap.users}"
 CADDY_BIN="${GEX_CADDY_BIN:-caddy}"
 CADDYFILE="${GEX_CADDYFILE:-/etc/caddy/Caddyfile}"
+SYSTEMCTL_BIN="${GEX_SYSTEMCTL_BIN:-systemctl}"
 SKIP_RELOAD="${GEX_SKIP_RELOAD:-0}"
 SKIP_CHOWN="${GEX_SKIP_CHOWN:-0}"
 MIN_LEN=20
@@ -32,14 +34,14 @@ if ! [[ "$username" =~ ^[A-Za-z0-9._-]+$ ]]; then
   exit 1
 fi
 
-read -r -s -p "Password (at least ${MIN_LEN} characters): " password
+IFS= read -r -s -p "Password (at least ${MIN_LEN} characters): " password
 printf '\n'
 if [ "${#password}" -lt "$MIN_LEN" ]; then
   echo "ERROR: password must be at least ${MIN_LEN} characters long." >&2
   exit 1
 fi
 
-read -r -s -p "Confirm password: " password_confirm
+IFS= read -r -s -p "Confirm password: " password_confirm
 printf '\n'
 if [ "$password" != "$password_confirm" ]; then
   echo "ERROR: passwords do not match." >&2
@@ -59,8 +61,26 @@ fi
 auth_dir="$(dirname "$AUTH_FILE")"
 mkdir -p "$auth_dir"
 
-tmp_file="$(mktemp "${auth_dir}/.gex_heatmap.users.XXXXXX")"
-trap 'rm -f "$tmp_file"' EXIT
+tmp_file="$(mktemp "${auth_dir}/.gex_heatmap.users.new.XXXXXX")"
+backup_file=""
+had_prev=0
+
+cleanup() {
+  rm -f "$tmp_file"
+  if [ -n "$backup_file" ]; then
+    rm -f "$backup_file"
+  fi
+}
+trap cleanup EXIT
+
+rollback() {
+  if [ "$had_prev" -eq 1 ] && [ -n "$backup_file" ] && [ -f "$backup_file" ]; then
+    mv -f "$backup_file" "$AUTH_FILE"
+    backup_file=""
+  else
+    rm -f "$AUTH_FILE"
+  fi
+}
 
 printf '%s %s\n' "$username" "$password_hash" > "$tmp_file"
 unset password_hash
@@ -70,12 +90,25 @@ if [ "$SKIP_CHOWN" != "1" ]; then
   chown root:caddy "$tmp_file"
 fi
 
+if [ -f "$AUTH_FILE" ]; then
+  had_prev=1
+  backup_file="$(mktemp "${auth_dir}/.gex_heatmap.users.bak.XXXXXX")"
+  cp -p "$AUTH_FILE" "$backup_file"
+fi
+
 mv -f "$tmp_file" "$AUTH_FILE"
-trap - EXIT
 
 if [ "$SKIP_RELOAD" != "1" ]; then
-  "$CADDY_BIN" validate --config "$CADDYFILE" --adapter caddyfile >/dev/null
-  systemctl reload caddy
+  if ! "$CADDY_BIN" validate --config "$CADDYFILE" --adapter caddyfile >/dev/null; then
+    rollback
+    echo "ERROR: Caddy config validation failed; reverted ${AUTH_FILE}." >&2
+    exit 1
+  fi
+  if ! "$SYSTEMCTL_BIN" reload caddy; then
+    rollback
+    echo "ERROR: systemctl reload caddy failed; reverted ${AUTH_FILE}." >&2
+    exit 1
+  fi
 fi
 
 echo "Updated Basic Auth account '${username}' in ${AUTH_FILE}."

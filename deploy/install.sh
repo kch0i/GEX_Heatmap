@@ -5,10 +5,12 @@ umask 022
 # Phase 2 installer for GEX_Heatmap:
 #   - Loopback-only OpenD (127.0.0.1:11111), publish timer, API server (127.0.0.1:8101)
 #   - Caddy reverse proxy + static viewer with site-wide Basic Auth on 127.0.0.1:8080
+#     and Unix-socket admin API (/run/caddy/admin.sock, 0700 caddy:caddy)
 #   - gex-heatmap-passwd CLI in /usr/local/bin/
 #   - cloudflared (official Cloudflare APT repo) using remotely-managed tunnel token
 # Safe to re-run: existing verified users, healthy venv, config.json, server.env,
-# Basic Auth users, OpenD env/drop-ins, and cloudflared token are preserved.
+# Basic Auth users, custom shared Caddyfile, OpenD env/drop-ins, and cloudflared token
+# are preserved.
 
 if [ "${EUID}" -ne 0 ]; then
   echo "ERROR: deploy/install.sh must be run as root (e.g. sudo bash deploy/install.sh)." >&2
@@ -32,9 +34,13 @@ ETC_GEX_DIR="/etc/gex_heatmap"
 SERVER_ENV_FILE="${ETC_GEX_DIR}/server.env"
 
 CADDY_DIR="/etc/caddy"
+CADDY_MAIN="${CADDY_DIR}/Caddyfile"
 CADDY_SITES_DIR="${CADDY_DIR}/sites"
+CADDY_SITE_FILE="${CADDY_SITES_DIR}/gex_heatmap.caddy"
 CADDY_AUTH_DIR="${CADDY_DIR}/auth"
 CADDY_AUTH_FILE="${CADDY_AUTH_DIR}/gex_heatmap.users"
+CADDY_DROPIN_DIR="/etc/systemd/system/caddy.service.d"
+CADDY_DROPIN_FILE="${CADDY_DROPIN_DIR}/gex-heatmap.conf"
 
 OPEND_DIR="/opt/opend"
 OPEND_BIN="${OPEND_DIR}/FutuOpenD"
@@ -42,18 +48,44 @@ OPEND_CFG="${OPEND_DIR}/FutuOpenD.xml"
 OPEND_HOME="/var/lib/opend"
 OPEND_ENV="/etc/opend/opend.env"
 
+CLOUDFLARED_BIN="/usr/bin/cloudflared"
 CLOUDFLARED_TOKEN="/etc/cloudflared/token"
 CLOUDFLARE_KEYRING="/usr/share/keyrings/cloudflare-main.gpg"
 CLOUDFLARE_APT_LIST="/etc/apt/sources.list.d/cloudflared.list"
+
+POLICY_RC="/usr/sbin/policy-rc.d"
+POLICY_RC_ACTIVE=0
+POLICY_RC_BACKUP=""
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 TMP_APP=""
 TMP_WEB=""
+TMP_CADDY=""
+
+restore_policy_rc() {
+  if [ "$POLICY_RC_ACTIVE" -eq 1 ]; then
+    if [ -n "$POLICY_RC_BACKUP" ] && [ -e "$POLICY_RC_BACKUP" ]; then
+      mv -f "$POLICY_RC_BACKUP" "$POLICY_RC"
+      POLICY_RC_BACKUP=""
+    else
+      rm -f "$POLICY_RC"
+    fi
+    POLICY_RC_ACTIVE=0
+  fi
+}
 
 cleanup() {
-  [ -n "$TMP_APP" ] && rm -rf "$TMP_APP"
-  [ -n "$TMP_WEB" ] && rm -rf "$TMP_WEB"
+  restore_policy_rc
+  if [ -n "$TMP_APP" ]; then
+    rm -rf "$TMP_APP"
+  fi
+  if [ -n "$TMP_WEB" ]; then
+    rm -rf "$TMP_WEB"
+  fi
+  if [ -n "$TMP_CADDY" ]; then
+    rm -rf "$TMP_CADDY"
+  fi
 }
 trap cleanup EXIT
 
@@ -99,6 +131,62 @@ ensure_service_user() {
       ;;
   esac
   log "Verified existing system user: ${user} (group=${primary_group}, home=${actual_home}, shell=${actual_shell})"
+}
+
+is_replaceable_caddyfile() {
+  local file="$1"
+  # Missing file -> safe to write managed Caddyfile.
+  if [ ! -f "$file" ]; then
+    return 0
+  fi
+  # Managed by GEX_Heatmap (current or previous phase-2 revision).
+  if grep -Fq "# Managed by GEX_Heatmap" "$file"; then
+    return 0
+  fi
+  # Previous phase-2 managed Caddyfile (before marker comment was added).
+  if grep -Fq "auto_https off" "$file" && \
+     grep -Fq "admin 127.0.0.1:2019" "$file" && \
+     grep -Fq "import /etc/caddy/sites/*.caddy" "$file" && \
+     [ "$(grep -Evc '^[[:space:]]*(#|$)' "$file")" -le 6 ]; then
+    return 0
+  fi
+  # Ubuntu 26.04 package default Caddyfile (:80 serving /usr/share/caddy).
+  if grep -Fq "root * /usr/share/caddy" "$file" && grep -Eq '^[[:space:]]*:80[[:space:]]*\{' "$file" && \
+     ! grep -Fq "import /etc/caddy/sites/*.caddy" "$file"; then
+    return 0
+  fi
+  return 1
+}
+
+install_caddy_without_autostart() {
+  # Prevent Debian/Ubuntu postinst from starting caddy on :80 before our loopback
+  # Caddyfile is in place, while preserving any pre-existing host policy-rc.d.
+  if [ -e "$POLICY_RC" ]; then
+    POLICY_RC_BACKUP="$(mktemp /tmp/gex-policy-rc.bak.XXXXXX)"
+    cp -a "$POLICY_RC" "$POLICY_RC_BACKUP"
+    cat > "$POLICY_RC" <<EOF
+#!/bin/sh
+case "\$1" in
+  caddy|caddy.service) exit 101 ;;
+esac
+exec "${POLICY_RC_BACKUP}" "\$@"
+EOF
+  else
+    cat > "$POLICY_RC" <<'EOF'
+#!/bin/sh
+case "$1" in
+  caddy|caddy.service) exit 101 ;;
+esac
+exit 0
+EOF
+  fi
+  chmod 0755 "$POLICY_RC"
+  POLICY_RC_ACTIVE=1
+
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y caddy
+
+  restore_policy_rc
 }
 
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
@@ -301,11 +389,10 @@ install -m 0644 "${APP_DIR}/deploy/systemd/journald-gex-heatmap.conf" \
   /etc/systemd/journald.conf.d/gex-heatmap.conf
 systemctl restart systemd-journald
 
-# 10. Install Caddy from Ubuntu official repository and configure site-wide Basic Auth.
+# 10. Install Caddy from Ubuntu official repository (without auto-starting on :80).
 if ! command -v caddy >/dev/null 2>&1; then
-  log "Installing caddy from Ubuntu official repository"
-  apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y caddy
+  log "Installing caddy from Ubuntu official repository (auto-start suppressed until loopback config is ready)"
+  install_caddy_without_autostart
 else
   log "caddy is already installed ($(caddy version 2>/dev/null || echo unknown))"
 fi
@@ -329,14 +416,54 @@ else
   log "Keeping existing Basic Auth users file at ${CADDY_AUTH_FILE}"
 fi
 
-install -m 0644 -o root -g root "${APP_DIR}/deploy/caddy/Caddyfile" "${CADDY_DIR}/Caddyfile"
-install -m 0644 -o root -g root "${APP_DIR}/deploy/caddy/gex_heatmap.caddy" "${CADDY_SITES_DIR}/gex_heatmap.caddy"
+# Stage and validate Caddy configuration BEFORE modifying /etc/caddy/ on disk.
+TMP_CADDY="$(mktemp -d)"
+mkdir -p "${TMP_CADDY}/sites"
+if [ -d "$CADDY_SITES_DIR" ]; then
+  for existing_site in "${CADDY_SITES_DIR}"/*.caddy; do
+    [ -e "$existing_site" ] || continue
+    if [ "$(basename "$existing_site")" = "gex_heatmap.caddy" ]; then
+      continue
+    fi
+    cp "$existing_site" "${TMP_CADDY}/sites/"
+  done
+fi
+cp "${APP_DIR}/deploy/caddy/gex_heatmap.caddy" "${TMP_CADDY}/sites/gex_heatmap.caddy"
 
-log "Validating Caddy configuration"
-caddy validate --config "${CADDY_DIR}/Caddyfile" --adapter caddyfile >/dev/null
+replace_main_caddyfile=0
+if is_replaceable_caddyfile "$CADDY_MAIN"; then
+  replace_main_caddyfile=1
+  sed "s|import /etc/caddy/sites/\*\.caddy|import ${TMP_CADDY}/sites/*.caddy|g" \
+    "${APP_DIR}/deploy/caddy/Caddyfile" > "${TMP_CADDY}/Caddyfile"
+else
+  log "Preserving existing custom ${CADDY_MAIN}"
+  if ! grep -Fq "import /etc/caddy/sites/*.caddy" "$CADDY_MAIN"; then
+    fail "Existing custom ${CADDY_MAIN} does not include 'import /etc/caddy/sites/*.caddy'. Add that line (and a Unix-socket admin directive) before re-running."
+  fi
+  sed "s|import /etc/caddy/sites/\*\.caddy|import ${TMP_CADDY}/sites/*.caddy|g" \
+    "$CADDY_MAIN" > "${TMP_CADDY}/Caddyfile"
+fi
 
-# 11. Install cloudflared from Cloudflare official APT repository.
-if ! command -v cloudflared >/dev/null 2>&1; then
+log "Validating staged Caddy configuration before writing to ${CADDY_DIR}"
+if ! caddy validate --config "${TMP_CADDY}/Caddyfile" --adapter caddyfile >/dev/null; then
+  fail "Staged Caddy configuration failed validation; existing files under ${CADDY_DIR} were not modified."
+fi
+
+if [ "$replace_main_caddyfile" -eq 1 ]; then
+  install -m 0644 -o root -g root "${APP_DIR}/deploy/caddy/Caddyfile" "$CADDY_MAIN"
+fi
+install -m 0644 -o root -g root "${APP_DIR}/deploy/caddy/gex_heatmap.caddy" "$CADDY_SITE_FILE"
+rm -rf "$TMP_CADDY"
+TMP_CADDY=""
+
+caddy validate --config "$CADDY_MAIN" --adapter caddyfile >/dev/null
+
+# Install Caddy systemd drop-in for private 0700 /run/caddy admin socket directory.
+install -d -m 0755 -o root -g root "$CADDY_DROPIN_DIR"
+install -m 0644 -o root -g root "${APP_DIR}/deploy/systemd/caddy-gex-heatmap.conf" "$CADDY_DROPIN_FILE"
+
+# 11. Install cloudflared from Cloudflare official APT repository and verify required flags.
+if [ ! -x "$CLOUDFLARED_BIN" ]; then
   log "Installing cloudflared from Cloudflare official APT repository"
   if ! command -v curl >/dev/null 2>&1; then
     apt-get update
@@ -351,17 +478,21 @@ if ! command -v cloudflared >/dev/null 2>&1; then
   apt-get update
   DEBIAN_FRONTEND=noninteractive apt-get install -y cloudflared
 else
-  log "cloudflared is already installed ($(cloudflared --version 2>/dev/null || echo unknown))"
+  log "cloudflared is already installed at ${CLOUDFLARED_BIN} ($("$CLOUDFLARED_BIN" --version 2>/dev/null || echo unknown))"
 fi
 
-# 12. Remove deprecated phase-1 gex-web.service and install phase-2 systemd units.
-# Note: never delete files inside /etc/systemd/system/opend.service.d/.
-if systemctl list-unit-files gex-web.service >/dev/null 2>&1 || [ -f /etc/systemd/system/gex-web.service ]; then
-  log "Disabling and removing deprecated gex-web.service"
-  systemctl disable --now gex-web.service 2>/dev/null || true
-  rm -f /etc/systemd/system/gex-web.service
+if [ ! -x "$CLOUDFLARED_BIN" ]; then
+  fail "Expected executable ${CLOUDFLARED_BIN} after installing cloudflared."
+fi
+if ! "$CLOUDFLARED_BIN" tunnel --help 2>&1 | grep -Fq -- "--metrics"; then
+  fail "${CLOUDFLARED_BIN} does not support --metrics; upgrade cloudflared from the official Cloudflare APT repository."
+fi
+if ! "$CLOUDFLARED_BIN" tunnel run --help 2>&1 | grep -Fq -- "--token-file"; then
+  fail "${CLOUDFLARED_BIN} does not support --token-file; upgrade cloudflared from the official Cloudflare APT repository."
 fi
 
+# 12. Install phase-2 systemd units (keep any pre-existing opend.service.d/ drop-ins
+#     and defer removing deprecated gex-web.service until new endpoints pass readiness checks).
 log "Installing systemd unit files"
 for unit in \
   opend.service \
@@ -377,8 +508,10 @@ done
 systemctl daemon-reload
 systemctl enable --now gex-server.service gex-publish.timer gex-metrics.timer
 systemctl restart gex-server.service
-systemctl enable --now caddy.service
-systemctl reload-or-restart caddy.service
+
+# Explicitly restart caddy so it picks up the 'gex' supplementary group and /run/caddy drop-in.
+systemctl enable caddy.service
+systemctl restart caddy.service
 
 # 13. Bounded readiness check for gex-server.service on 127.0.0.1:8101.
 log "Waiting for gex-server.service on 127.0.0.1:8101"
@@ -403,9 +536,14 @@ if [ "$server_ready" -ne 1 ]; then
   fail "gex-server.service failed readiness check on 127.0.0.1:8101. Check: journalctl -u gex-server.service -n 50 --no-pager"
 fi
 
-# 14. Bounded readiness check for caddy.service on 127.0.0.1:8080 (must enforce 401 without auth).
+# 14. Bounded readiness check for caddy.service on 127.0.0.1:8080:
+#     - MainPID listens on 127.0.0.1:8080
+#     - Unauthenticated GET / returns 401
+#     - Running caddy process holds the 'gex' supplementary GID and can read DATA_DIR
 log "Waiting for caddy.service on 127.0.0.1:8080"
+gex_gid="$(getent group gex | cut -d: -f3)"
 caddy_ready=0
+caddy_pid=0
 for _ in $(seq 1 20); do
   if systemctl is-active --quiet caddy.service; then
     caddy_pid="$(systemctl show -p MainPID --value caddy.service 2>/dev/null || echo 0)"
@@ -432,7 +570,27 @@ if [ "$caddy_ready" -ne 1 ]; then
   fail "caddy.service failed readiness/auth check on 127.0.0.1:8080 (expected HTTP 401 without credentials). Check: journalctl -u caddy.service -n 50 --no-pager"
 fi
 
-# 15. Check cloudflared tunnel token (never read or printed; skip enabling if missing).
+if ! awk -v gid="$gex_gid" '/^Groups:/ { for (i = 2; i <= NF; i++) if ($i == gid) found = 1 } END { exit !found }' "/proc/${caddy_pid}/status" 2>/dev/null; then
+  fail "Running caddy.service (pid=${caddy_pid}) does not have supplementary group 'gex' (gid=${gex_gid})."
+fi
+if ! runuser -u caddy -- test -r "$DATA_DIR" -a -x "$DATA_DIR"; then
+  fail "User 'caddy' cannot read/traverse ${DATA_DIR}."
+fi
+
+# 15. Only after both new endpoints (8101 and 8080) pass readiness checks, retire phase-1 gex-web.service.
+if [ -f /etc/systemd/system/gex-web.service ] || systemctl is-active --quiet gex-web.service 2>/dev/null || systemctl is-enabled --quiet gex-web.service 2>/dev/null; then
+  log "Retiring deprecated phase-1 gex-web.service"
+  if ! systemctl disable --now gex-web.service; then
+    fail "Failed to disable/stop deprecated gex-web.service."
+  fi
+  if systemctl is-active --quiet gex-web.service; then
+    fail "Deprecated gex-web.service is still active after stop."
+  fi
+  rm -f /etc/systemd/system/gex-web.service
+  systemctl daemon-reload
+fi
+
+# 16. Check cloudflared tunnel token (never read or printed; skip enabling if missing).
 if [ -f "$CLOUDFLARED_TOKEN" ]; then
   log "Found ${CLOUDFLARED_TOKEN}; enabling cloudflared.service"
   systemctl enable --now cloudflared.service
@@ -445,7 +603,7 @@ else
 EOF
 fi
 
-# 16. Check OpenD installation and env file (never downloaded; never reads credentials).
+# 17. Check OpenD installation and env file (never downloaded; never reads credentials).
 if [ -d /etc/systemd/system/opend.service.d ] && [ -n "$(ls -A /etc/systemd/system/opend.service.d 2>/dev/null)" ]; then
   log "NOTICE: Existing drop-in(s) kept under /etc/systemd/system/opend.service.d/."
   log "  If an older drop-in overrides ExecStart=, you may remove it after verifying opend.service."

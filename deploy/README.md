@@ -8,16 +8,17 @@
 浏览器（公网） → Cloudflare Tunnel (cloudflared) → Caddy 127.0.0.1:8080（全站 Basic Auth）
                                                      ├ /        → 静态网页 /opt/gex_heatmap/web
                                                      ├ /data/*  → /var/lib/gex_heatmap/data（Cache-Control: no-store）
-                                                     └ /api/*   → 后端 127.0.0.1:8101 (gex-server.service)
+                                                     └ /api/*   → 后端 127.0.0.1:8101（反代剥离 Authorization 头）
 本地调试       → ssh -L 8080:127.0.0.1:8080 → Caddy（走 Basic Auth）
                  ssh -L 8101:127.0.0.1:8101 → 后端（仅本地调试）
 ```
 
-- **主机不开公网 Web 端口**：防火墙（`ufw`）只开 SSH（`22`），**不开 `80` / `443`**。OpenD（`11111`）、后端（`8101`）、Caddy（`8080` 及 admin `2019`）全部只监听 `127.0.0.1`。
+- **主机不开公网 Web 端口**：防火墙（`ufw`）只开 SSH（`22`），**不开 `80` / `443`**。OpenD（`11111`）、后端（`8101`）、Caddy（`8080`）、cloudflared 指标端口（`20241`）全部只监听 `127.0.0.1`。
+- **Caddy 管理接口隔离本机进程**：通过 `/etc/systemd/system/caddy.service.d/gex-heatmap.conf` 将管理 API 绑定到 `/run/caddy/admin.sock`（目录权限 `0700`、`UMask=0077`，仅 `caddy` 与 `root` 可访问），不开 TCP `2019` 端口，防止同机其他进程读写 Caddy 运行配置。
 - **无账号时默认拒绝**：未运行 `gex-heatmap-passwd` 设置密码前，Caddy 对所有路径返回 `401 Unauthorized`，不会裸奔开放网站。全站仅支持单个账号且无注册接口，服务器只保存 bcrypt 哈希。
 - **只看行情，不触碰交易**：程序只连接本地行情接口，不调用交易或解锁交易接口。
 - **不存储脚本托管的凭证**：OpenD 账号（`/etc/opend/opend.env`）、Tunnel Token（`/etc/cloudflared/token`）、网站密码均由部署者自行设置，`install.sh` 不创建、不读取、不打印任何凭证内容。
-- **数据与日志有上限**：journald 日志限制在 200 MB 以内，`metrics.csv` 超过 20 MB 自动轮转并只保留一份 `.1`。
+- **数据与日志有上限**：journald 日志限制在 200 MB 以内，`metrics.csv` 超过 20 MB 或表头升级时自动轮转为 `.1` 并只保留一份。
 
 目录布局：
 
@@ -32,9 +33,10 @@
 | `/var/lib/gex_heatmap/history` | 历史快照 | `gex:gex` `0750` |
 | `/var/lib/gex_heatmap/metrics.csv` | 主机与服务每分钟监控指标 | `gex:gex` |
 | `/etc/gex_heatmap/server.env` | 后端允许的 `Origin` 列表（`GEX_ALLOWED_ORIGINS`） | `root:gex` `0640` |
-| `/etc/caddy/Caddyfile` | 主配置（关闭自动 HTTPS、admin 仅绑 `127.0.0.1:2019`，`import sites/*.caddy`） | `root:root` `0644` |
+| `/etc/caddy/Caddyfile` | 主配置（关闭自动 HTTPS、admin 使用 `/run/caddy/admin.sock`，`import sites/*.caddy`） | `root:root` `0644` |
 | `/etc/caddy/sites/gex_heatmap.caddy` | 本项目站点片段（可与同机其他项目共存） | `root:root` `0644` |
 | `/etc/caddy/auth/gex_heatmap.users` | 网站单账号 bcrypt 哈希 | `root:caddy` `0640` |
+| `/etc/systemd/system/caddy.service.d/gex-heatmap.conf` | Caddy 运行目录 drop-in（`RuntimeDirectoryMode=0700`、`UMask=0077`） | `root:root` `0644` |
 | `/usr/local/bin/gex-heatmap-passwd` | 交互式设置/修改网站账号密码命令 | `root:root` `0755` |
 | `/etc/opend/opend.env` | OpenD 自动登录账号（`OPEND_LOGIN_ACCOUNT=...`，由部署者自行创建） | `root:root` `0600` |
 | `/etc/cloudflared/token` | Cloudflare Tunnel 远程管理 Token（由部署者自行创建） | `root:root` `0600` |
@@ -76,9 +78,9 @@ sudo bash deploy/install.sh
 - 创建或校验无登录 shell 的系统用户 `gex`（`HOME=/var/lib/gex_heatmap/home`）和 `opend`（`HOME=/var/lib/opend`）；
 - 仅将白名单已跟踪发布文件复制到 `/opt/gex_heatmap/app` 并统一设为 `root:root` 与安全只读权限；
 - 建立或修复虚拟环境并安装 `.[opend]` 可选依赖（含 `futu-api`）；
-- 从 Ubuntu 官方源安装 `caddy`，把 `caddy` 加入 `gex` 组以只读访问 `/var/lib/gex_heatmap/data`，写入 `/etc/caddy/Caddyfile` 与 `/etc/caddy/sites/gex_heatmap.caddy`，安装 `/usr/local/bin/gex-heatmap-passwd`；
-- 从 Cloudflare 官方 APT 源（`https://pkg.cloudflare.com/cloudflared`，GPG key 来自 `https://pkg.cloudflare.com/cloudflare-main.gpg`）安装 `cloudflared`；
-- 停用并移除第一阶段遗留的 `gex-web.service`，启用 `gex-server.service`、`caddy.service`、`gex-publish.timer`、`gex-metrics.timer`，并做本地就绪检查（`127.0.0.1:8101/api/health` 返回 `200`，未登录访问 `127.0.0.1:8080/` 返回 `401`）；
+- 从 Ubuntu 官方源安装 `caddy`（首次安装时通过临时 `policy-rc.d` 阻止默认 `:80` 站点自动启动，随后原样恢复主机策略），将 `caddy` 加入 `gex` 组，在临时目录校验通过后再写入配置（保留已有的自定义共享 `Caddyfile`），安装 `caddy.service.d/gex-heatmap.conf` 与 `/usr/local/bin/gex-heatmap-passwd`；
+- 从 Cloudflare 官方 APT 源（`https://pkg.cloudflare.com/cloudflared`，GPG key 来自 `https://pkg.cloudflare.com/cloudflare-main.gpg`）安装 `/usr/bin/cloudflared` 并校验其支持 `--metrics` 与 `--token-file`；
+- 启动 `gex-server.service` 与重启 `caddy.service`（确保新进程持有 `gex` 补充组与 Unix socket admin），待 `127.0.0.1:8101/api/health` 返回 `200`、未登录 `127.0.0.1:8080/` 返回 `401` 且校验通过 `caddy` 进程补充组与数据目录可读后，才停用并移除第一阶段遗留的 `gex-web.service`；
 - 仅在不存在时创建默认 `config.json` 与 `server.env`（未运行 `gex-heatmap-passwd` 前不创建 `gex_heatmap.users`，Caddy 默认拒绝所有请求返回 `401`）；**绝不删除** `/etc/systemd/system/opend.service.d/` 里的现有 drop-in；不下载 OpenD，不创建/读取 `opend.env` 与 `cloudflared/token`。
 
 ---
@@ -129,21 +131,25 @@ sudo -u opend -H env HOME=/var/lib/opend bash -c \
 
 看到登录成功、行情权限正常后，按 `Ctrl+C` 退出前台进程。
 
-2. 由你本人创建 `/etc/opend/opend.env`（仅 `root` 可读），写入登录账号（不含密码）：
+2. 先创建受限权限文件 `/etc/opend/opend.env`（`root:root 0600`），再用编辑器录入登录账号（**不要把账号直接写进命令行参数，以免进入 shell 历史或 sudo 日志**）：
 
 ```bash
 sudo install -d -m 0700 -o root -g root /etc/opend
-sudo bash -c 'umask 077 && cat > /etc/opend/opend.env <<EOF
-OPEND_LOGIN_ACCOUNT=<你的富途或moomoo登录账号>
-EOF'
-sudo chmod 0600 /etc/opend/opend.env
+sudo install -m 0600 -o root -g root /dev/null /etc/opend/opend.env
+sudo nano /etc/opend/opend.env
 ```
 
-3. 交给 systemd 托管：
+在编辑器中写入一行（不含密码）并保存：
+
+```ini
+OPEND_LOGIN_ACCOUNT=你的登录账号
+```
+
+3. 交给 systemd 托管，并用不展开进程命令行的命令核对状态（避免在转贴输出时泄露 `-login_account`）：
 
 ```bash
 sudo systemctl enable --now opend.service
-sudo systemctl status opend.service --no-pager
+sudo systemctl show opend.service -p ActiveState -p SubState -p MainPID -p MemoryCurrent
 ```
 
 > **从旧版升级提示**：如果你之前在 `/etc/systemd/system/opend.service.d/` 里建过用于传递 `-login_account` 的 drop-in（例如 `account.conf`），其中的 `ExecStart=` 会覆盖新版 `opend.service` 的 `ExecStart`。`install.sh` 不会删除你的 drop-in；升级完成后，确认 `/etc/opend/opend.env` 正常即可手动删除旧 drop-in 并重载：
@@ -159,7 +165,7 @@ sudo systemctl status opend.service --no-pager
 
 ## 4. 设置网站登录账号
 
-运行交互式命令设置全站唯一的 Basic Auth 账号（密码至少 20 位，输入不回显、不进 shell 历史，仅将 bcrypt 哈希写入 `/etc/caddy/auth/gex_heatmap.users` 并自动重载 Caddy）：
+运行交互式命令设置全站唯一的 Basic Auth 账号（密码至少 20 位，输入不回显、不进 shell 历史、保留首尾空格，仅将 bcrypt 哈希写入 `/etc/caddy/auth/gex_heatmap.users` 并校验重载 Caddy；若校验或重载失败会自动恢复原账号文件）：
 
 ```bash
 sudo gex-heatmap-passwd
@@ -175,19 +181,31 @@ sudo gex-heatmap-passwd
 2. 在该 Tunnel 的 **Published application routes（公网主机名）** 中添加路由：
    - 子域名：例如 `gex.<你的域名>`
    - Service：`http://127.0.0.1:8080`
-3. 复制 Cloudflare 提供的 Tunnel Token，保存到服务器上的 `/etc/cloudflared/token`（确保无多余换行或空格，权限 `0600`）：
+3. 先创建受限权限文件 `/etc/cloudflared/token`（`root:root 0600`），再用交互式不回显方式或编辑器写入 Token（**切勿把 Token 写进命令行参数，以免留在 shell 历史、进程列表或 sudo 日志中**）：
+
+方式 A（交互式不回显录入，推荐）：
 
 ```bash
 sudo install -d -m 0700 -o root -g root /etc/cloudflared
-sudo bash -c 'umask 077 && printf "%s" "<粘贴Tunnel_Token>" > /etc/cloudflared/token'
-sudo chmod 0600 /etc/cloudflared/token
+sudo install -m 0600 -o root -g root /dev/null /etc/cloudflared/token
+sudo bash -c 'IFS= read -r -s -p "Cloudflare Tunnel Token: " tok && printf "%s" "$tok" > /etc/cloudflared/token && unset tok && echo'
 ```
 
-4. 启动并启用 `cloudflared.service`（使用 `--token-file`，Token 不会出现在 `ps` 命令行中）：
+方式 B（编辑器直接粘贴，保存时确保无多余换行或空格）：
+
+```bash
+sudo install -d -m 0700 -o root -g root /etc/cloudflared
+sudo install -m 0600 -o root -g root /dev/null /etc/cloudflared/token
+sudo nano /etc/cloudflared/token
+```
+
+> **安全提醒**：如果你此前曾把 Tunnel Token 直接粘贴进普通 shell 命令行参数里执行过，请在 Cloudflare Zero Trust 控制台轮换（重新生成）该 Tunnel Token 并重新写入 `/etc/cloudflared/token`。
+
+4. 启动并启用 `cloudflared.service`（使用 `--token-file` 与 `--metrics 127.0.0.1:20241`）：
 
 ```bash
 sudo systemctl enable --now cloudflared.service
-sudo systemctl status cloudflared.service --no-pager
+sudo systemctl show cloudflared.service -p ActiveState -p SubState -p MainPID -p MemoryCurrent
 ```
 
 5. 把公网子域名加入后端允许的 `Origin` 列表（供网页保存配置时通过 CSRF 校验），然后重启后端：
@@ -213,16 +231,20 @@ ssh -L 8080:127.0.0.1:8080 <user>@<server>
 
 在本地浏览器访问 `http://127.0.0.1:8080`，输入 `gex-heatmap-passwd` 设置的账号密码即可查看面板与修改配置。
 
-### 确认所有服务只监听 `127.0.0.1`
+### 确认所有服务只监听 `127.0.0.1` 与受限 Unix socket
+
+只核对本地监听列（第 4 列）与进程列（第 6 列）：
 
 ```bash
-sudo ss -tlnp | grep -E 'FutuOpenD|OpenD|caddy|python|cloudflared'
+sudo ss -H -tlnp | awk '$6 ~ /FutuOpenD|OpenD|caddy|python|cloudflared/ {print $4, $6}'
+sudo ss -H -xlnp | grep '/run/caddy/admin.sock'
+sudo ls -ld /run/caddy
 ```
 
-核对输出：
-- OpenD（`11111`，以及若启用的 Telnet/WebSocket）、后端（`8101`）、Caddy（`8080` 与 admin `2019`）必须全部只绑定在 `127.0.0.1`；
-- 不得出现 `0.0.0.0`、`[::]` 或 `*`；
-- `ufw status` 仅放行 SSH（`22`），不放行 `80` / `443`。
+预期核对结果：
+- TCP 本地监听列只包含 `127.0.0.1:11111`（OpenD，及若启用的回环 Telnet/WebSocket）、`127.0.0.1:8101`（后端）、`127.0.0.1:8080`（Caddy）、`127.0.0.1:20241`（cloudflared metrics）；不得出现 `0.0.0.0`、`[::]` 或 `*`；
+- Caddy 管理 API 只监听 `/run/caddy/admin.sock`，且 `/run/caddy` 权限为 `drwx------`（`caddy:caddy`）；
+- `sudo ufw status` 仅放行 SSH（`22`），不放行 `80` / `443`。
 
 ---
 
@@ -231,9 +253,14 @@ sudo ss -tlnp | grep -E 'FutuOpenD|OpenD|caddy|python|cloudflared'
 ### 查看服务和定时器状态
 
 ```bash
-sudo systemctl status opend.service gex-server.service caddy.service cloudflared.service --no-pager
+for u in opend.service gex-server.service caddy.service cloudflared.service; do
+  echo "=== $u ==="
+  sudo systemctl show "$u" -p ActiveState -p SubState -p MainPID -p MemoryCurrent
+done
 sudo systemctl list-timers 'gex-*' --no-pager
 ```
+
+> 提醒：`opend.service` 按 OpenD 要求在启动参数传入 `-login_account`，如需向他人提供排障输出，请使用上面的 `systemctl show` 摘要，避免粘贴包含完整进程树的 `systemctl status opend.service`。
 
 ### 查看日志
 
@@ -254,7 +281,7 @@ sudo cat /var/lib/gex_heatmap/data/health.json
 sudo tail -n 20 /var/lib/gex_heatmap/metrics.csv
 ```
 
-`metrics.csv` 各列含义（每分钟第 30 秒追加一行，超过 20 MB 轮转为 `metrics.csv.1`）：
+`metrics.csv` 各列含义（每分钟第 30 秒追加一行，超过 20 MB 或旧版表头升级时自动轮转为 `metrics.csv.1`）：
 
 | 列名 | 说明 |
 |---|---|
@@ -285,7 +312,7 @@ sudo systemctl stop gex-publish.service gex-metrics.service gex-server.service c
 
 ### 更新代码
 
-在代码仓库目录 `git pull` 后重新执行 `sudo bash deploy/install.sh`（不会覆盖 `config.json`、`server.env`、Basic Auth 账号、`opend.env` 和 Tunnel Token）。
+在代码仓库目录 `git pull` 后重新执行 `sudo bash deploy/install.sh`（不会覆盖 `config.json`、`server.env`、Basic Auth 账号、自定义共享 `Caddyfile`、`opend.env` 和 Tunnel Token）。
 
 ### 完全卸载
 
@@ -295,11 +322,12 @@ sudo systemctl disable --now gex-publish.timer gex-metrics.timer 2>/dev/null || 
 sudo systemctl stop gex-publish.service gex-metrics.service 2>/dev/null || true
 sudo systemctl disable --now gex-server.service cloudflared.service opend.service 2>/dev/null || true
 
-# 2. 移除本项目 Caddy 站点片段和账号文件（如无其他项目共用 Caddy，再停用 caddy.service）
+# 2. 移除本项目 Caddy 站点片段和账号文件（如无其他项目共用 Caddy，再停用 caddy.service 并删 drop-in）
 sudo rm -f /etc/caddy/sites/gex_heatmap.caddy /etc/caddy/auth/gex_heatmap.users
 sudo systemctl reload caddy.service 2>/dev/null || true
 # 如确定无其他项目使用 Caddy：
 # sudo systemctl disable --now caddy.service
+# sudo rm -f /etc/systemd/system/caddy.service.d/gex-heatmap.conf
 
 # 3. 删除 systemd unit、journald 限额与 CLI
 sudo rm -f /etc/systemd/system/opend.service \

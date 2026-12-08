@@ -422,10 +422,10 @@ def test_cli_allows_output_outside_repo(tmp_path: Path, monkeypatch):
     assert payload["symbol"] == "US.SPY"
 
 
-def test_security_no_trade_api_references_in_fetch_package():
-    fetch_dir = Path(__file__).resolve().parents[1] / "src" / "gex_heatmap" / "fetch"
-    py_files = sorted(fetch_dir.rglob("*.py"))
-    assert py_files, "Expected Python files in src/gex_heatmap/fetch/"
+def test_security_no_trade_api_references_in_src():
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    py_files = sorted(src_dir.rglob("*.py"))
+    assert py_files, "Expected Python files in src/"
 
     for py_file in py_files:
         source = py_file.read_text(encoding="utf-8")

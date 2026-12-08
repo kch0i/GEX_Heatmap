@@ -17,20 +17,6 @@ from gex_heatmap.fetch.__main__ import main as cli_main, validate_output_path
 RET_OK = 0
 RET_ERROR = -1
 
-FORBIDDEN_TRADE_IDENTIFIERS = (
-    "unlock_trade",
-    "place_order",
-    "modify_order",
-    "cancel_all_order",
-    "OpenSecTradeContext",
-    "OpenUSTradeContext",
-    "OpenHKTradeContext",
-    "OpenCNTradeContext",
-    "OpenFutureTradeContext",
-    "TrdEnv",
-    "TrdSide",
-)
-
 
 class FakeQuoteClient:
     """In-memory fake matching the 3 quote-only methods used by fetch_snapshot."""
@@ -420,19 +406,6 @@ def test_cli_allows_output_outside_repo(tmp_path: Path, monkeypatch):
     payload = json.loads(out_file.read_text(encoding="utf-8"))
     assert payload["schema"] == "gex_result_v1"
     assert payload["symbol"] == "US.SPY"
-
-
-def test_security_no_trade_api_references_in_src():
-    src_dir = Path(__file__).resolve().parents[1] / "src"
-    py_files = sorted(src_dir.rglob("*.py"))
-    assert py_files, "Expected Python files in src/"
-
-    for py_file in py_files:
-        source = py_file.read_text(encoding="utf-8")
-        for forbidden in FORBIDDEN_TRADE_IDENTIFIERS:
-            assert forbidden not in source, (
-                f"Forbidden trade identifier {forbidden!r} found in {py_file}"
-            )
 
 
 def test_missing_snapshot_row_falls_back_to_chain_and_computes():

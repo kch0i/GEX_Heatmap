@@ -6,7 +6,7 @@ never from hard-coded dates.
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 from functools import lru_cache
 
 import exchange_calendars
@@ -35,3 +35,13 @@ def expiry_close_utc(expiry: str) -> str:
 def sessions_between(start: str, end: str) -> list[str]:
     """NYSE trading days from `start` to `end` inclusive, as YYYY-MM-DD strings."""
     return [d.strftime("%Y-%m-%d") for d in _xnys().sessions_in_range(start, end)]
+
+
+def is_regular_session_open(now_utc: datetime) -> bool:
+    """Return whether the NYSE regular session is open at this instant."""
+    now_utc = now_utc.astimezone(timezone.utc)
+    day = now_utc.date().isoformat()
+    calendar = _xnys()
+    return calendar.is_session(day) and (
+        calendar.session_open(day) <= now_utc < calendar.session_close(day)
+    )

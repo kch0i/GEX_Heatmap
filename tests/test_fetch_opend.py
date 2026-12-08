@@ -5,7 +5,9 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import sys
 from typing import Any
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -382,6 +384,23 @@ def test_max_expiries_limits_sorted_expirations():
 def test_open_quote_client_rejects_non_local_host(bad_host: str):
     with pytest.raises(ValueError, match="non-local"):
         open_quote_client(host=bad_host)
+
+
+@pytest.mark.parametrize("connection_id", [0, 1])
+def test_open_quote_client_bounded_connection(monkeypatch, connection_id):
+    sdk = Mock()
+    client = sdk.OpenQuoteContext.return_value
+    client.get_sync_conn_id.return_value = connection_id
+    monkeypatch.setitem(sys.modules, "futu", sdk)
+    if connection_id:
+        assert open_quote_client(connect_timeout=0) is client
+        client.close.assert_not_called()
+    else:
+        with pytest.raises(TimeoutError, match="timed out"):
+            open_quote_client(connect_timeout=0)
+        client.close.assert_called_once_with()
+    sdk.OpenQuoteContext.assert_called_once_with(host="127.0.0.1", port=11111, is_async_connect=True)
+    client.set_sync_query_connect_timeout.assert_called_once_with(0)
 
 
 def test_cli_rejects_output_inside_repo():

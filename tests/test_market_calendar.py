@@ -1,7 +1,9 @@
 """Expected closes are from the published NYSE 2026-2027 holiday and early-close schedule."""
+from datetime import datetime
+
 import pytest
 
-from gex_heatmap.market_calendar import expiry_close_utc, sessions_between
+from gex_heatmap.market_calendar import expiry_close_utc, is_regular_session_open, sessions_between
 
 
 @pytest.mark.parametrize(
@@ -25,3 +27,19 @@ def test_non_session_raises(day):
 
 def test_sessions_between_skips_weekend_and_holiday():
     assert sessions_between("2026-12-24", "2026-12-29") == ["2026-12-24", "2026-12-28", "2026-12-29"]
+
+
+@pytest.mark.parametrize(
+    "timestamp, expected",
+    [
+        ("2026-07-06T13:29:59Z", False),
+        ("2026-07-06T13:30:00Z", True),
+        ("2026-12-07T15:00:00Z", True),
+        ("2026-12-07T21:01:00Z", False),
+        ("2026-11-27T17:59:59Z", True),
+        ("2026-11-27T18:00:00Z", False),
+        ("2026-12-25T15:00:00Z", False),
+    ],
+)
+def test_is_regular_session_open(timestamp, expected):
+    assert is_regular_session_open(datetime.fromisoformat(timestamp)) is expected

@@ -40,7 +40,9 @@ class QuoteClient(Protocol):
     def get_market_snapshot(self, code_list: list[str]) -> tuple[int, Any]: ...
 
 
-def open_quote_client(host: str = "127.0.0.1", port: int = 11111):
+def open_quote_client(
+    host: str = "127.0.0.1", port: int = 11111, *, connect_timeout: float | None = None
+):
     """Open a quote-only connection to a local OpenD instance.
 
     Refuses any non-loopback host so credentials and quotes stay local.
@@ -54,7 +56,22 @@ def open_quote_client(host: str = "127.0.0.1", port: int = 11111):
 
     from futu import OpenQuoteContext  # Lazy import so tests work without futu-api installed
 
-    return OpenQuoteContext(host=host.strip(), port=port)
+    if connect_timeout is None:
+        return OpenQuoteContext(host=host.strip(), port=port)
+
+    # The SDK's synchronous constructor retries indefinitely when OpenD is down.
+    deadline = time.monotonic() + connect_timeout
+    client = OpenQuoteContext(host=host.strip(), port=port, is_async_connect=True)
+    try:
+        client.set_sync_query_connect_timeout(connect_timeout)
+        while not client.get_sync_conn_id():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("OpenD connection timed out")
+            time.sleep(0.05)
+    except BaseException:
+        client.close()
+        raise
+    return client
 
 
 def _utc_now() -> datetime:

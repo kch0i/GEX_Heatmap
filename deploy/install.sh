@@ -572,7 +572,7 @@ fi
 if ! awk -v gid="$gex_gid" '/^Groups:/ { for (i = 2; i <= NF; i++) if ($i == gid) found = 1 } END { exit !found }' "/proc/${caddy_pid}/status" 2>/dev/null; then
   fail "Running caddy.service (pid=${caddy_pid}) does not have supplementary group 'gex' (gid=${gex_gid})."
 fi
-if ! runuser -u caddy -- test -r "$DATA_DIR" -a -x "$DATA_DIR"; then
+if ! runuser -u caddy -- bash -c '[ -r "$1" ] && [ -x "$1" ]' _ "$DATA_DIR"; then  # bash builtin: uutils test ignores supplementary groups
   fail "User 'caddy' cannot read/traverse ${DATA_DIR}."
 fi
 

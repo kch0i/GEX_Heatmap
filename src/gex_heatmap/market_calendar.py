@@ -39,6 +39,8 @@ def sessions_between(start: str, end: str) -> list[str]:
 
 def is_regular_session_open(now_utc: datetime) -> bool:
     """Return whether the NYSE regular session is open at this instant."""
+    if now_utc.tzinfo is None or now_utc.utcoffset() is None:
+        raise ValueError("now_utc must be timezone-aware")
     now_utc = now_utc.astimezone(timezone.utc)
     day = now_utc.date().isoformat()
     calendar = _xnys()

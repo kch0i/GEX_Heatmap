@@ -47,9 +47,12 @@ def load_config(path: Path) -> dict:
     ):
         raise ValueError("symbols must contain 1 to 5 distinct US tickers in US.XXX format")
 
-    for key in ("max_expiries", "history_every_minutes", "history_retention_days"):
+    for key in ("max_expiries", "history_retention_days"):
         if type(config[key]) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
+    history_minutes = config["history_every_minutes"]
+    if type(history_minutes) is not int or not 1 <= history_minutes <= 60:
+        raise ValueError("history_every_minutes must be an integer between 1 and 60")
     free_gb = config["history_min_free_gb"]
     if (
         type(free_gb) not in (int, float)
@@ -62,18 +65,21 @@ def load_config(path: Path) -> dict:
 
 def _write_json(path: Path, data) -> None:
     payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        temp = Path(stream.name)
-        try:
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
             if path.suffix == ".gz":
                 with gzip.GzipFile(filename="", fileobj=stream, mode="wb") as compressed:
                     compressed.write(payload.encode("utf-8"))
             else:
                 stream.write(payload.encode("utf-8"))
-            stream.close()
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _log(message: str) -> None:
@@ -235,6 +241,10 @@ def _publish_round(args, out: Path, history: Path | None, now: datetime, health:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # The SDK can include upstream response text in console and file logs.
+    for logger_name in ("FTConsoleLog", "FTFileLog"):
+        logging.getLogger(logger_name).disabled = True
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--out", required=True)
@@ -267,6 +277,7 @@ def main(argv: list[str] | None = None) -> int:
                 "symbols": _previous_symbols(health_path),
                 "last_error": None,
                 "history_paused": False,
+                "history_error": None,
             }
             try:
                 health["market_open"] = is_regular_session_open(now)
@@ -285,7 +296,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    # The SDK can include upstream response text in console and file logs.
-    for logger_name in ("FTConsoleLog", "FTFileLog"):
-        logging.getLogger(logger_name).disabled = True
     raise SystemExit(main())

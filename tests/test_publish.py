@@ -1,8 +1,9 @@
-from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
 import gzip
 import json
+import logging
+from stat import S_IMODE
 from unittest.mock import Mock
 
 import pytest
@@ -44,6 +45,8 @@ def test_partial_failure_preserves_result_and_counts_failures(job, monkeypatch, 
         for symbol in ("US.SPY", "US.QQQ")
     ]
     assert read_json(out / "US.QQQ.json")["schema"] == "gex_result_v1"
+    for name in ("US.SPY.json", "US.QQQ.json", "index.json", "health.json"):
+        assert S_IMODE((out / name).stat().st_mode) == 0o644
     old = (out / "US.SPY.json").read_bytes()
     old_health = read_json(out / "health.json")
     get_snapshot = client.get_market_snapshot
@@ -84,6 +87,7 @@ def test_closed_round_only_updates_health_and_force_publishes(job, monkeypatch):
     health = read_json(out / "health.json")
     assert health["market_open"] is False
     assert health["opend_reachable"] is None
+    assert health["history_error"] is None
     connect.assert_not_called()
 
     assert publish.main([*argv, "--force"]) == 0
@@ -91,9 +95,17 @@ def test_closed_round_only_updates_health_and_force_publishes(job, monkeypatch):
     assert (out / "US.SPY.json").is_file()
 
 
-def test_unreachable_opend_records_failure_and_empty_index(job):
+def test_unreachable_opend_records_failure_and_empty_index(job, monkeypatch):
     _, out, _, argv, _, connect = job
-    connect.side_effect = TimeoutError("untrusted upstream details")
+    loggers = [logging.getLogger(name) for name in ("FTConsoleLog", "FTFileLog")]
+    for logger in loggers:
+        monkeypatch.setattr(logger, "disabled", False)
+
+    def offline(**_):
+        assert all(logger.disabled for logger in loggers)
+        raise TimeoutError("untrusted upstream details")
+
+    connect.side_effect = offline
     assert publish.main(argv) == 1
     health = read_json(out / "health.json")
     assert health["opend_reachable"] is False
@@ -102,26 +114,29 @@ def test_unreachable_opend_records_failure_and_empty_index(job):
     assert read_json(out / "index.json") == []
 
 
-def test_atomic_write_failure_leaves_old_result_and_cleans_temp(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stage", ["write", "fsync"])
+def test_atomic_write_failure_leaves_old_result_and_cleans_temp(tmp_path, monkeypatch, stage):
     out = tmp_path / "result.json"
     publish._write_json(out, {"previous": True})
 
     open_temp = publish.tempfile.NamedTemporaryFile
 
-    @contextmanager
     def interrupted_open(*args, **kwargs):
-        with open_temp(*args, **kwargs) as stream:
-            original_write = stream.write
+        stream = open_temp(*args, **kwargs)
+        original_write = stream.write
 
-            def interrupted_write(data):
-                original_write(data[:4])
-                assert read_json(out) == {"previous": True}
-                raise OSError("simulated partial write")
+        def interrupted_write(data):
+            original_write(data[:4])
+            assert read_json(out) == {"previous": True}
+            raise OSError("simulated partial write")
 
-            monkeypatch.setattr(stream, "write", interrupted_write)
-            yield stream
+        monkeypatch.setattr(stream, "write", interrupted_write)
+        return stream
 
-    monkeypatch.setattr(publish.tempfile, "NamedTemporaryFile", interrupted_open)
+    if stage == "write":
+        monkeypatch.setattr(publish.tempfile, "NamedTemporaryFile", interrupted_open)
+    else:
+        monkeypatch.setattr(publish.os, "fsync", Mock(side_effect=OSError("simulated fsync failure")))
     with pytest.raises(OSError):
         publish._write_json(out, {"previous": False})
     assert read_json(out) == {"previous": True}
@@ -151,7 +166,10 @@ def test_history_cadence_retention_and_low_disk(job, monkeypatch, minute, free, 
     assert archive.is_file() is writes
     if writes:
         assert json.loads(gzip.decompress(archive.read_bytes())) == read_json(out / "US.SPY.json")
-    assert read_json(out / "health.json")["history_paused"] is paused
+        assert S_IMODE(archive.stat().st_mode) == 0o644
+    health = read_json(out / "health.json")
+    assert health["history_paused"] is paused
+    assert health["history_error"] is None
 
 
 @pytest.mark.parametrize("data", [
@@ -162,6 +180,7 @@ def test_history_cadence_retention_and_low_disk(job, monkeypatch, minute, free, 
     '{"symbols": ["US.OTHER/.."]}',
     '{"max_expiries": true}',
     '{"history_every_minutes": 0}',
+    '{"history_every_minutes": 61}',
     '{"history_retention_days": -1}',
     '{"history_min_free_gb": NaN}',
 ])

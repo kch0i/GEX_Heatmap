@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 import math
+import sys
 import time
 from typing import Any, Callable, Protocol
 from zoneinfo import ZoneInfo
@@ -53,6 +54,12 @@ def open_quote_client(
         )
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         raise ValueError(f"Invalid port: {port!r}")
+    if connect_timeout is not None and (
+        isinstance(connect_timeout, bool)
+        or not isinstance(connect_timeout, (int, float))
+        or not 0 <= connect_timeout <= sys.float_info.max
+    ):
+        raise ValueError("connect_timeout must be a finite nonnegative number or None")
 
     from futu import OpenQuoteContext  # Lazy import so tests work without futu-api installed
 

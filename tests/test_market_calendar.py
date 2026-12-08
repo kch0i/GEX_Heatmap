@@ -43,3 +43,8 @@ def test_sessions_between_skips_weekend_and_holiday():
 )
 def test_is_regular_session_open(timestamp, expected):
     assert is_regular_session_open(datetime.fromisoformat(timestamp)) is expected
+
+
+def test_is_regular_session_open_rejects_naive_datetime():
+    with pytest.raises(ValueError, match="timezone-aware"):
+        is_regular_session_open(datetime(2026, 12, 7, 15))

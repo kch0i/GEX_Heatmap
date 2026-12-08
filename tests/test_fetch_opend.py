@@ -386,6 +386,13 @@ def test_open_quote_client_rejects_non_local_host(bad_host: str):
         open_quote_client(host=bad_host)
 
 
+@pytest.mark.parametrize("timeout", [True, -1, math.nan, math.inf, "5", 10**400])
+def test_open_quote_client_rejects_invalid_timeout(monkeypatch, timeout):
+    monkeypatch.setitem(sys.modules, "futu", None)
+    with pytest.raises(ValueError, match="connect_timeout"):
+        open_quote_client(connect_timeout=timeout)
+
+
 @pytest.mark.parametrize("connection_id", [0, 1])
 def test_open_quote_client_bounded_connection(monkeypatch, connection_id):
     sdk = Mock()

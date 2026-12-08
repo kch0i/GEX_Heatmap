@@ -1,0 +1,13 @@
+[Unit]
+Description=Collect GEX Heatmap host and service metrics
+
+[Service]
+Type=oneshot
+User=gex
+Group=gex
+WorkingDirectory=/var/lib/gex_heatmap
+ExecStart=/opt/gex_heatmap/app/deploy/metrics.sh
+TimeoutStartSec=15
+MemoryMax=64M
+NoNewPrivileges=true
+PrivateTmp=true

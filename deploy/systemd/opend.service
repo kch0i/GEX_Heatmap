@@ -1,0 +1,24 @@
+[Unit]
+Description=Futu / moomoo OpenD (loopback only)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/opend/FutuOpenD
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=opend
+Group=opend
+WorkingDirectory=/opt/opend
+Environment=HOME=/var/lib/opend
+ExecStart=/opt/opend/FutuOpenD -api_ip=127.0.0.1 -api_port=11111 -login_by_remember=1 -no_monitor=1 -simulate_trade=disable
+StandardInput=null
+Restart=on-failure
+RestartSec=10
+MemoryMax=512M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

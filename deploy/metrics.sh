@@ -113,7 +113,7 @@ for comm_file in /proc/[0-9]*/comm; do
       ;;
     python*)
       cmdline_file="${proc_dir}/cmdline"
-      if [ -r "$cmdline_file" ] && tr '\0' ' ' < "$cmdline_file" 2>/dev/null | grep -Fq "gex_heatmap.server"; then
+      if [ -r "$cmdline_file" ] && tr '\0' ' ' < "$cmdline_file" 2>/dev/null | grep -F "gex_heatmap.server" >/dev/null; then
         rss_val=$(read_proc_rss "$status_file")
         if [ -n "$rss_val" ]; then
           server_rss_total=$((server_rss_total + rss_val))

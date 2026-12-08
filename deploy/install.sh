@@ -483,10 +483,10 @@ fi
 if [ ! -x "$CLOUDFLARED_BIN" ]; then
   fail "Expected executable ${CLOUDFLARED_BIN} after installing cloudflared."
 fi
-if ! "$CLOUDFLARED_BIN" tunnel --help 2>&1 | grep -Fq -- "--metrics"; then
+if ! "$CLOUDFLARED_BIN" tunnel --help 2>&1 | grep -F -- "--metrics" >/dev/null; then
   fail "${CLOUDFLARED_BIN} does not support --metrics; upgrade cloudflared from the official Cloudflare APT repository."
 fi
-if ! "$CLOUDFLARED_BIN" tunnel run --help 2>&1 | grep -Fq -- "--token-file"; then
+if ! "$CLOUDFLARED_BIN" tunnel run --help 2>&1 | grep -F -- "--token-file" >/dev/null; then
   fail "${CLOUDFLARED_BIN} does not support --token-file; upgrade cloudflared from the official Cloudflare APT repository."
 fi
 

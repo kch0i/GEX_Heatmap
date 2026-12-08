@@ -232,9 +232,8 @@ if [ "$SRC_REAL" != "$DST_REAL" ]; then
     # Pass safe.directory so running under sudo on a non-root checkout does not fail.
     git -c "safe.directory=${REPO_DIR}" -C "$REPO_DIR" ls-files -z -- \
       pyproject.toml README.md LICENSE src web deploy | \
-      tar -C "$REPO_DIR" --null --files-from=- \
-        --exclude='web/data' --exclude='web/data/*' \
-        -cf - | \
+      tar -C "$REPO_DIR" --exclude='web/data' --exclude='web/data/*' \
+        --null --files-from=- -cf - | \
       tar --no-same-owner --no-same-permissions -C "$TMP_APP" -xf -
   else
     release_items=()

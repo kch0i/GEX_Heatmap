@@ -10,25 +10,45 @@ ALLOWED_FUTU_MODULE = "src/gex_heatmap/fetch/opend.py"
 
 FORBIDDEN_TRADE_IDENTIFIERS = frozenset(
     {
+        # Unlock / order execution
         "unlock_trade",
         "place_order",
+        "place_combo_order",
         "modify_order",
+        "change_order",
         "cancel_order",
         "cancel_all_order",
-        "TrdEnv",
-        "TrdSide",
-        "accinfo_query",
-        "position_list_query",
+        # Account & cash flow
         "get_acc_list",
+        "accinfo_query",
+        "acctradinginfo_query",
+        "comboorder_tradinginfo_query",
+        "get_margin_ratio",
+        "get_acc_cash_flow",
         "get_acc_card_info",
+        "on_async_sub_acc_push",
+        # Positions
+        "position_list_query",
+        # Orders & deals
         "order_list_query",
         "history_order_list_query",
         "deal_list_query",
         "history_deal_list_query",
         "order_fee_query",
-        "get_margin_ratio",
-        "acctradinginfo_query",
+        # Trade constants / handlers
+        "TrdEnv",
+        "TrdSide",
+        "TrdMarket",
+        "ModifyOrderOp",
+        "TradeOrderHandlerBase",
+        "TradeDealHandlerBase",
     }
+)
+
+_TYPE_PARAM_NODES = tuple(
+    getattr(ast, name)
+    for name in ("TypeVar", "ParamSpec", "TypeVarTuple")
+    if hasattr(ast, name)
 )
 
 
@@ -51,6 +71,18 @@ def _iter_code_identifiers(node: ast.AST):
         yield node.arg
     elif isinstance(node, ast.keyword) and node.arg is not None:
         yield node.arg
+    elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+        yield node.name
+    elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None:
+        yield node.name
+    elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+        yield node.rest
+    elif isinstance(node, ast.MatchClass):
+        yield from node.kwd_attrs
+    elif isinstance(node, (ast.Global, ast.Nonlocal)):
+        yield from node.names
+    elif _TYPE_PARAM_NODES and isinstance(node, _TYPE_PARAM_NODES):
+        yield node.name
 
 
 def find_security_violations(source: str, rel_path: str) -> list[str]:
@@ -72,7 +104,7 @@ def find_security_violations(source: str, rel_path: str) -> list[str]:
 
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            if mod == "futu" or mod.startswith("futu."):
+            if node.level == 0 and (mod == "futu" or mod.startswith("futu.")):
                 if mod == "futu.trade" or mod.startswith("futu.trade."):
                     violations.append(
                         f"{norm_path}:{lineno}: disallowed import from {mod!r}"
@@ -137,8 +169,22 @@ def test_comments_and_docstrings_do_not_trigger_false_positives():
         ("client.accinfo_query()\n", "src/gex_heatmap/fetch/opend.py"),
         ("client.position_list_query()\n", "src/gex_heatmap/fetch/opend.py"),
         ("client.get_acc_list()\n", "src/gex_heatmap/fetch/opend.py"),
+        ("client.get_acc_cash_flow()\n", "src/gex_heatmap/fetch/opend.py"),
+        ("client.place_combo_order()\n", "src/gex_heatmap/fetch/opend.py"),
+        ("client.comboorder_tradinginfo_query()\n", "src/gex_heatmap/fetch/opend.py"),
+        ("client.change_order()\n", "src/gex_heatmap/fetch/opend.py"),
+        ("client.order_list_query()\n", "src/gex_heatmap/fetch/opend.py"),
+        ("client.history_order_list_query()\n", "src/gex_heatmap/fetch/opend.py"),
+        ("client.deal_list_query()\n", "src/gex_heatmap/fetch/opend.py"),
+        ("client.history_deal_list_query()\n", "src/gex_heatmap/fetch/opend.py"),
         ("import futu\n", "src/gex_heatmap/fetch/opend.py"),
         ("from futu import OpenQuoteContext\n", "src/gex_heatmap/core/gex.py"),
+        ("try:\n    pass\nexcept Exception as unlock_trade:\n    pass\n", "src/gex_heatmap/core/gex.py"),
+        ("match obj:\n    case get_acc_cash_flow:\n        pass\n", "src/gex_heatmap/core/gex.py"),
+        ("match obj:\n    case [*place_order]:\n        pass\n", "src/gex_heatmap/core/gex.py"),
+        ("match obj:\n    case {'a': 1, **position_list_query}:\n        pass\n", "src/gex_heatmap/core/gex.py"),
+        ("match obj:\n    case Foo(accinfo_query=1):\n        pass\n", "src/gex_heatmap/core/gex.py"),
+        ("def f():\n    global unlock_trade\n", "src/gex_heatmap/core/gex.py"),
     ],
 )
 def test_ast_catches_forbidden_trade_apis_and_imports(source: str, rel_path: str):
@@ -149,3 +195,8 @@ def test_ast_catches_forbidden_trade_apis_and_imports(source: str, rel_path: str
 def test_ast_allows_open_quote_context_in_opend_module():
     source = "from futu import OpenQuoteContext\n"
     assert find_security_violations(source, ALLOWED_FUTU_MODULE) == []
+
+
+def test_ast_allows_relative_futu_import():
+    source = "from .futu import local_helper\n"
+    assert find_security_violations(source, "src/gex_heatmap/core/gex.py") == []

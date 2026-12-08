@@ -1,0 +1,7 @@
+# Managed by GEX_Heatmap (shared multi-project Caddy entrypoint)
+{
+	auto_https off
+	admin unix//run/caddy/admin.sock
+}
+
+import /etc/caddy/sites/*.caddy

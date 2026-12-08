@@ -1,14 +1,15 @@
 [Unit]
-Description=GEX Heatmap static web viewer (loopback only)
+Description=GEX Heatmap local API backend (loopback only)
 After=network.target
 
 [Service]
 Type=exec
 User=gex
 Group=gex
-WorkingDirectory=/opt/gex_heatmap/web
+WorkingDirectory=/var/lib/gex_heatmap
 Environment=HOME=/var/lib/gex_heatmap/home
-ExecStart=/usr/bin/python3 -m http.server 8100 --bind 127.0.0.1 --directory /opt/gex_heatmap/web
+EnvironmentFile=-/etc/gex_heatmap/server.env
+ExecStart=/opt/gex_heatmap/app/deploy/run-server.sh
 Restart=on-failure
 RestartSec=5
 MemoryMax=128M

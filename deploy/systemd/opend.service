@@ -4,6 +4,7 @@ After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/opt/opend/FutuOpenD
 ConditionPathExists=/opt/opend/FutuOpenD.xml
+ConditionPathExists=/etc/opend/opend.env
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -13,8 +14,9 @@ User=opend
 Group=opend
 WorkingDirectory=/opt/opend
 Environment=HOME=/var/lib/opend
+EnvironmentFile=/etc/opend/opend.env
 ExecStartPre=/opt/gex_heatmap/app/deploy/check-opend-config.sh /opt/opend/FutuOpenD.xml
-ExecStart=/opt/opend/FutuOpenD -cfg_file=/opt/opend/FutuOpenD.xml -api_ip=127.0.0.1 -api_port=11111 -websocket_ip=127.0.0.1 -login_by_remember=1 -no_monitor=1
+ExecStart=/opt/opend/FutuOpenD -cfg_file=/opt/opend/FutuOpenD.xml -api_ip=127.0.0.1 -api_port=11111 -websocket_ip=127.0.0.1 -login_account=${OPEND_LOGIN_ACCOUNT} -login_by_remember=1 -no_monitor=1
 StandardInput=null
 Restart=on-failure
 RestartSec=10

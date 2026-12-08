@@ -9,14 +9,24 @@ MAX_BYTES="${GEX_METRICS_MAX_BYTES:-20971520}"
 PUBLISH_UNIT="${GEX_PUBLISH_UNIT:-gex-publish.service}"
 SYSTEMCTL_BIN="${GEX_SYSTEMCTL_BIN:-systemctl}"
 
-HEADER="utc_time,mem_total_kb,mem_available_kb,swap_used_kb,root_avail_gib,opend_rss_kb,publish_duration_ms,publish_result,publish_exit_code,data_dir_mib"
+HEADER="utc_time,mem_total_kb,mem_available_kb,swap_used_kb,root_avail_gib,opend_rss_kb,caddy_rss_kb,server_rss_kb,cloudflared_rss_kb,publish_duration_ms,publish_result,publish_exit_code,data_dir_mib"
 
 mkdir -p "$(dirname "$METRICS_FILE")"
 
-# Rotate once when file exceeds MAX_BYTES (default 20 MB), keeping only .1.
+# Rotate when existing file exceeds MAX_BYTES (default 20 MB) OR has an outdated header
+# (e.g. upgrading from the 10-column phase-1 schema to the 13-column phase-2 schema).
 if [ -f "$METRICS_FILE" ]; then
+  rotate_needed=0
   file_size=$(stat -c '%s' "$METRICS_FILE" 2>/dev/null || echo 0)
   if [ "$file_size" -gt "$MAX_BYTES" ]; then
+    rotate_needed=1
+  elif [ -s "$METRICS_FILE" ]; then
+    IFS= read -r existing_header < "$METRICS_FILE" || existing_header=""
+    if [ "$existing_header" != "$HEADER" ]; then
+      rotate_needed=1
+    fi
+  fi
+  if [ "$rotate_needed" -eq 1 ]; then
     mv -f "$METRICS_FILE" "${METRICS_FILE}.1"
   fi
 fi
@@ -57,31 +67,71 @@ else
   root_avail_gib="NA"
 fi
 
-# Sum VmRSS (kB) of FutuOpenD / OpenD processes via /proc (no extra dependencies).
+# Sum VmRSS (kB) for OpenD, Caddy, gex_heatmap.server, and cloudflared via /proc.
 opend_rss_total=0
 opend_found=0
+caddy_rss_total=0
+caddy_found=0
+server_rss_total=0
+server_found=0
+cloudflared_rss_total=0
+cloudflared_found=0
+
+read_proc_rss() {
+  local status_file="$1"
+  if [ -r "$status_file" ]; then
+    awk '/^VmRSS:/ {print $2; exit}' "$status_file" 2>/dev/null || true
+  fi
+}
+
 for comm_file in /proc/[0-9]*/comm; do
   [ -r "$comm_file" ] || continue
   read -r proc_name < "$comm_file" 2>/dev/null || continue
+  proc_dir="${comm_file%/comm}"
+  status_file="${proc_dir}/status"
   case "$proc_name" in
     FutuOpenD|OpenD)
-      status_file="${comm_file%/comm}/status"
-      if [ -r "$status_file" ]; then
-        rss_val=$(awk '/^VmRSS:/ {print $2; exit}' "$status_file" 2>/dev/null || true)
+      rss_val=$(read_proc_rss "$status_file")
+      if [ -n "$rss_val" ]; then
+        opend_rss_total=$((opend_rss_total + rss_val))
+        opend_found=1
+      fi
+      ;;
+    caddy)
+      rss_val=$(read_proc_rss "$status_file")
+      if [ -n "$rss_val" ]; then
+        caddy_rss_total=$((caddy_rss_total + rss_val))
+        caddy_found=1
+      fi
+      ;;
+    cloudflared)
+      rss_val=$(read_proc_rss "$status_file")
+      if [ -n "$rss_val" ]; then
+        cloudflared_rss_total=$((cloudflared_rss_total + rss_val))
+        cloudflared_found=1
+      fi
+      ;;
+    python*)
+      cmdline_file="${proc_dir}/cmdline"
+      if [ -r "$cmdline_file" ] && tr '\0' ' ' < "$cmdline_file" 2>/dev/null | grep -Fq "gex_heatmap.server"; then
+        rss_val=$(read_proc_rss "$status_file")
         if [ -n "$rss_val" ]; then
-          opend_rss_total=$((opend_rss_total + rss_val))
-          opend_found=1
+          server_rss_total=$((server_rss_total + rss_val))
+          server_found=1
         fi
       fi
       ;;
   esac
 done
 
-if [ "$opend_found" -eq 1 ]; then
-  opend_rss_kb="$opend_rss_total"
-else
-  opend_rss_kb="NA"
-fi
+opend_rss_kb="NA"
+[ "$opend_found" -eq 1 ] && opend_rss_kb="$opend_rss_total"
+caddy_rss_kb="NA"
+[ "$caddy_found" -eq 1 ] && caddy_rss_kb="$caddy_rss_total"
+server_rss_kb="NA"
+[ "$server_found" -eq 1 ] && server_rss_kb="$server_rss_total"
+cloudflared_rss_kb="NA"
+[ "$cloudflared_found" -eq 1 ] && cloudflared_rss_kb="$cloudflared_rss_total"
 
 # Last completed gex-publish.service duration, result, and exit code / signal.
 # Validate the whole tuple so an in-progress run is never recorded as success/0.
@@ -172,13 +222,16 @@ else
   data_dir_mib="NA"
 fi
 
-printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
   "$utc_time" \
   "$mem_total_kb" \
   "$mem_available_kb" \
   "$swap_used_kb" \
   "$root_avail_gib" \
   "$opend_rss_kb" \
+  "$caddy_rss_kb" \
+  "$server_rss_kb" \
+  "$cloudflared_rss_kb" \
   "$publish_duration_ms" \
   "$publish_result" \
   "$publish_exit_code" \

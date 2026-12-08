@@ -1,0 +1,20 @@
+:8080 {
+	bind 127.0.0.1
+
+	basicauth /* {
+		import /etc/caddy/auth/gex_heatmap.users*
+	}
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8101 {
+			header_up -Authorization
+		}
+	}
+
+	handle {
+		@data path /data/*
+		header @data Cache-Control "no-store"
+		root * /opt/gex_heatmap/web
+		file_server
+	}
+}

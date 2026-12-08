@@ -347,17 +347,19 @@ async function startSettings() {
   const expiries = byId("max-expiries");
   const save = byId("save-settings");
   let health = {};
+  let healthSequence = 0;
   let current;
   let limits;
   const refreshHealth = () => renderHealth(health, current?.symbols);
+  const loadHealth = async () => {
+    const sequence = ++healthSequence;
+    const latest = await fetchJson("/api/health").catch(() => ({}));
+    if (sequence !== healthSequence) return;
+    health = latest;
+    refreshHealth();
+  };
   status.textContent = copy.settingsLoading;
-  void fetchJson("/api/health").then(data => {
-    health = data;
-    refreshHealth();
-  }).catch(() => {
-    health = {};
-    refreshHealth();
-  });
+  void loadHealth();
   try {
     const response = await fetch("/api/config");
     if (!response.ok) {
@@ -413,6 +415,7 @@ async function startSettings() {
         current = await response.json();
         fill(current);
         refreshHealth();
+        void loadHealth();
         status.textContent = copy.savedSettings;
       } else {
         status.textContent = copy.saveError(response.status);

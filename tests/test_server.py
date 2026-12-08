@@ -64,9 +64,26 @@ def test_loopback_config_and_health(api):
     assert {key: body[key] for key in health} == health
 
 
+@pytest.mark.parametrize("origin", [ORIGIN, "http://127.0.0.1:8080", "http://[::1]:8080"])
+def test_accepts_browser_origin(origin):
+    assert server.parse_allowed_origin(origin) == origin
+
+
+@pytest.mark.parametrize("origin", [
+    ORIGIN + "/", ORIGIN + "/settings", ORIGIN + "?", ORIGIN + "#fragment",
+    ORIGIN + ":65536", ORIGIN + ":443", "gex.example.test", "https://user@gex.example.test",
+])
+def test_startup_rejects_invalid_allowed_origin(origin, capsys):
+    with pytest.raises(SystemExit) as failure:
+        server.main(["--config", "config.json", "--data", ".", "--allowed-origin", origin])
+    assert failure.value.code == 2
+    assert "argument --allowed-origin:" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("override", [
     {"X-GEX-Request": None}, {"X-GEX-Request": "0"}, {"Origin": None},
     {"Origin": ORIGIN + ".invalid"}, {"Content-Type": "text/plain"}, {"Content-Type": None},
+    {"Origin": None, "Content-Type": "application/json; charset=utf-8"},
 ])
 def test_config_requires_all_csrf_headers(api, override):
     before = api.config_path.read_bytes()
@@ -100,6 +117,24 @@ def test_invalid_configuration_leaves_existing_file(api, body):
     assert api.config_path.read_bytes() == before
 
 
+@pytest.mark.parametrize("original", [None, b"{", b'{"max_expiries":0}'])
+def test_unreadable_configuration_is_never_replaced(api, original):
+    path = api.config_path
+    if original is None:
+        path.unlink()
+    else:
+        path.write_bytes(original)
+
+    status, _, _ = request(api, "GET", "/api/config")
+    assert status == 500
+    status, _, _ = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(EDIT).encode())
+    assert status == 500
+    if original is None:
+        assert not path.exists()
+    else:
+        assert path.read_bytes() == original
+
+
 def test_config_limit_and_atomic_save_preserves_history(api, monkeypatch):
     path = api.config_path
     before = path.read_bytes()
@@ -113,7 +148,12 @@ def test_config_limit_and_atomic_save_preserves_history(api, monkeypatch):
     real_replace = _storage.os.replace
     fsync = Mock(wraps=real_fsync)
 
+    def load_config(target):
+        assert api.config_lock.locked()
+        return _storage.load_config(target)
+
     def replace(source, target):
+        assert api.config_lock.locked()
         assert target == path
         assert source.parent == path.parent
         assert path.read_bytes() == before
@@ -121,10 +161,13 @@ def test_config_limit_and_atomic_save_preserves_history(api, monkeypatch):
         fsync.assert_called_once()
         real_replace(source, target)
 
+    monkeypatch.setattr(server, "load_config", load_config)
     monkeypatch.setattr(_storage.os, "fsync", fsync)
     monkeypatch.setattr(_storage.os, "replace", replace)
-    status, _, saved = request(api, "PUT", "/api/config", headers=HEADERS, body=padded)
+    headers = HEADERS | {"Content-Type": "application/json; charset=utf-8"}
+    status, _, saved = request(api, "PUT", "/api/config", headers=headers, body=padded)
     assert status == 200
+    assert not api.config_lock.locked()
     assert saved == json.loads(path.read_bytes()) == EDIT | {
         "history_every_minutes": 15, "history_retention_days": 7, "history_min_free_gb": 2,
     }
@@ -137,6 +180,7 @@ def test_write_error_returns_500_and_keeps_config(api, monkeypatch):
     monkeypatch.setattr(_storage.os, "replace", Mock(side_effect=OSError("simulated replace failure")))
     status, _, body = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(EDIT).encode())
     assert status == 500
+    assert not api.config_lock.locked()
     assert body == {"error": "Could not save configuration"}
     assert api.config_path.read_bytes() == before
     assert list(api.config_path.parent.iterdir()) == [api.config_path]

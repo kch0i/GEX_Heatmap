@@ -7,10 +7,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+from threading import Lock
+from urllib.parse import urlsplit
 
 from ._storage import EDITABLE_LIMITS, load_config, validate_config, write_json
 
 MAX_BODY = 16 * 1024
+
+
+def parse_allowed_origin(value: str) -> str:
+    message = "Expected an HTTP(S) origin with no path, query or fragment"
+    if not re.fullmatch(r"https?://(?:[a-z0-9.-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?", value):
+        raise argparse.ArgumentTypeError(message)
+    try:
+        port = urlsplit(value).port
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(message) from exc
+    default_port = 443 if value.startswith("https:") else 80
+    if port is not None and (port == default_port or not value.endswith(f":{port}")):
+        raise argparse.ArgumentTypeError("Use the browser's port format and omit the default port")
+    return value
 
 
 def reject_constant(_value: str) -> None:
@@ -22,6 +38,7 @@ class ApiServer(ThreadingHTTPServer):
         self.config_path = config
         self.health_path = data / "health.json"
         self.allowed_origins = frozenset(allowed_origins)
+        self.config_lock = Lock()
         super().__init__(("127.0.0.1", port), ApiHandler)
 
 
@@ -82,9 +99,11 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         origins = self.headers.get_all("Origin", [])
+        content_types = self.headers.get_all("Content-Type", [])
         if (
             self.headers.get_all("X-GEX-Request") != ["1"]
-            or [item.lower() for item in self.headers.get_all("Content-Type", [])] != ["application/json"]
+            or len(content_types) != 1
+            or content_types[0].split(";", 1)[0].strip().lower() != "application/json"
             or len(origins) != 1
             or origins[0] not in self.server.allowed_origins
         ):
@@ -113,26 +132,28 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.respond(400, {"error": "Configuration must include symbols and max_expiries"})
             return
 
+        with self.server.config_lock:
+            status, result = self.save_config(requested)
+        self.respond(status, result)
+
+    def save_config(self, requested: dict) -> tuple[int, dict]:
         path = self.server.config_path
         try:
             current = load_config(path)
         except (OSError, ValueError, RecursionError) as exc:
             self.log_error("Could not read current configuration (%s)", type(exc).__name__)
-            self.respond(500, {"error": "Could not read current configuration"})
-            return
+            return 500, {"error": "Could not read current configuration"}
         history = {key: current[key] for key in current.keys() - EDITABLE_LIMITS.keys()}
         try:
             saved = validate_config(requested | history)
         except ValueError as exc:
-            self.respond(400, {"error": str(exc)})
-            return
+            return 400, {"error": str(exc)}
         try:
             write_json(path, saved)
         except OSError as exc:
             self.log_error("Could not save configuration (%s)", type(exc).__name__)
-            self.respond(500, {"error": "Could not save configuration"})
-            return
-        self.respond(200, saved)
+            return 500, {"error": "Could not save configuration"}
+        return 200, saved
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -140,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--port", default=8101, type=int)
-    parser.add_argument("--allowed-origin", required=True, action="append")
+    parser.add_argument("--allowed-origin", required=True, action="append", type=parse_allowed_origin)
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")

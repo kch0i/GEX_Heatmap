@@ -1,9 +1,9 @@
 [Unit]
-Description=Run GEX Heatmap metrics collector every minute
+Description=Run GEX Heatmap metrics collector every minute (offset from publish)
 
 [Timer]
-OnCalendar=*-*-* *:*:00
-AccuracySec=5s
+OnCalendar=*-*-* *:*:30
+AccuracySec=2s
 Persistent=false
 Unit=gex-metrics.service
 

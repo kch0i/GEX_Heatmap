@@ -1,0 +1,18 @@
+[Unit]
+Description=Cloudflare Tunnel daemon (remotely-managed token)
+After=network-online.target caddy.service
+Wants=network-online.target
+ConditionPathExists=/etc/cloudflared/token
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run --token-file /etc/cloudflared/token
+Restart=on-failure
+RestartSec=5
+MemoryMax=128M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

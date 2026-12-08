@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Set or replace the single Basic Auth account for GEX_Heatmap in Caddy.
+# Passwords are read silently via stdin and hashed with caddy (bcrypt);
+# plaintext passwords never appear in shell history, process args, or on disk.
+
+AUTH_FILE="${GEX_PASSWD_FILE:-/etc/caddy/auth/gex_heatmap.users}"
+CADDY_BIN="${GEX_CADDY_BIN:-caddy}"
+CADDYFILE="${GEX_CADDYFILE:-/etc/caddy/Caddyfile}"
+SKIP_RELOAD="${GEX_SKIP_RELOAD:-0}"
+SKIP_CHOWN="${GEX_SKIP_CHOWN:-0}"
+MIN_LEN=20
+
+if [ "$SKIP_CHOWN" != "1" ] && [ "${EUID}" -ne 0 ]; then
+  echo "ERROR: gex-heatmap-passwd must be run as root (e.g. sudo gex-heatmap-passwd)." >&2
+  exit 1
+fi
+
+if ! command -v "$CADDY_BIN" >/dev/null 2>&1; then
+  echo "ERROR: caddy binary not found: ${CADDY_BIN}" >&2
+  exit 1
+fi
+
+read -r -p "Username: " username
+if [ -z "$username" ]; then
+  echo "ERROR: username cannot be empty." >&2
+  exit 1
+fi
+if ! [[ "$username" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "ERROR: username may only contain letters, digits, '.', '_', and '-'." >&2
+  exit 1
+fi
+
+read -r -s -p "Password (at least ${MIN_LEN} characters): " password
+printf '\n'
+if [ "${#password}" -lt "$MIN_LEN" ]; then
+  echo "ERROR: password must be at least ${MIN_LEN} characters long." >&2
+  exit 1
+fi
+
+read -r -s -p "Confirm password: " password_confirm
+printf '\n'
+if [ "$password" != "$password_confirm" ]; then
+  echo "ERROR: passwords do not match." >&2
+  exit 1
+fi
+
+# Pass plaintext via stdin (with newline + confirmation line for caddy hash-password)
+# so it never appears in process arguments (ps).
+password_hash=$(printf '%s\n%s\n' "$password" "$password" | "$CADDY_BIN" hash-password --algorithm bcrypt | tail -n 1)
+unset password password_confirm
+
+if [ -z "$password_hash" ]; then
+  echo "ERROR: failed to generate bcrypt password hash." >&2
+  exit 1
+fi
+
+auth_dir="$(dirname "$AUTH_FILE")"
+mkdir -p "$auth_dir"
+
+tmp_file="$(mktemp "${auth_dir}/.gex_heatmap.users.XXXXXX")"
+trap 'rm -f "$tmp_file"' EXIT
+
+printf '%s %s\n' "$username" "$password_hash" > "$tmp_file"
+unset password_hash
+
+chmod 0640 "$tmp_file"
+if [ "$SKIP_CHOWN" != "1" ]; then
+  chown root:caddy "$tmp_file"
+fi
+
+mv -f "$tmp_file" "$AUTH_FILE"
+trap - EXIT
+
+if [ "$SKIP_RELOAD" != "1" ]; then
+  "$CADDY_BIN" validate --config "$CADDYFILE" --adapter caddyfile >/dev/null
+  systemctl reload caddy
+fi
+
+echo "Updated Basic Auth account '${username}' in ${AUTH_FILE}."

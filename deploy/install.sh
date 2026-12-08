@@ -2,8 +2,13 @@
 set -euo pipefail
 umask 022
 
-# Phase 1 installer for GEX_Heatmap (loopback-only services, SSH tunnel access).
-# Safe to re-run: existing verified users, directories, healthy venv, and config.json are preserved.
+# Phase 2 installer for GEX_Heatmap:
+#   - Loopback-only OpenD (127.0.0.1:11111), publish timer, API server (127.0.0.1:8101)
+#   - Caddy reverse proxy + static viewer with site-wide Basic Auth on 127.0.0.1:8080
+#   - gex-heatmap-passwd CLI in /usr/local/bin/
+#   - cloudflared (official Cloudflare APT repo) using remotely-managed tunnel token
+# Safe to re-run: existing verified users, healthy venv, config.json, server.env,
+# Basic Auth users, OpenD env/drop-ins, and cloudflared token are preserved.
 
 if [ "${EUID}" -ne 0 ]; then
   echo "ERROR: deploy/install.sh must be run as root (e.g. sudo bash deploy/install.sh)." >&2
@@ -23,10 +28,23 @@ DATA_DIR="${VAR_DIR}/data"
 HISTORY_DIR="${VAR_DIR}/history"
 CONFIG_FILE="${VAR_DIR}/config.json"
 
+ETC_GEX_DIR="/etc/gex_heatmap"
+SERVER_ENV_FILE="${ETC_GEX_DIR}/server.env"
+
+CADDY_DIR="/etc/caddy"
+CADDY_SITES_DIR="${CADDY_DIR}/sites"
+CADDY_AUTH_DIR="${CADDY_DIR}/auth"
+CADDY_AUTH_FILE="${CADDY_AUTH_DIR}/gex_heatmap.users"
+
 OPEND_DIR="/opt/opend"
 OPEND_BIN="${OPEND_DIR}/FutuOpenD"
 OPEND_CFG="${OPEND_DIR}/FutuOpenD.xml"
 OPEND_HOME="/var/lib/opend"
+OPEND_ENV="/etc/opend/opend.env"
+
+CLOUDFLARED_TOKEN="/etc/cloudflared/token"
+CLOUDFLARE_KEYRING="/usr/share/keyrings/cloudflare-main.gpg"
+CLOUDFLARE_APT_LIST="/etc/apt/sources.list.d/cloudflared.list"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
@@ -95,6 +113,10 @@ if ! command -v ss >/dev/null 2>&1; then
   fail "ss (iproute2) not found; required to verify loopback service binding."
 fi
 
+if ! command -v apt-get >/dev/null 2>&1; then
+  fail "apt-get not found. This installer targets Ubuntu with APT."
+fi
+
 # 1. Create or verify dedicated system users (no login shell, fixed HOME).
 ensure_service_user gex "$GEX_HOME"
 ensure_service_user opend "$OPEND_HOME"
@@ -104,6 +126,7 @@ install -d -m 0755 "$OPT_ROOT"
 install -d -m 0750 -o gex -g gex "$VAR_DIR" "$DATA_DIR" "$HISTORY_DIR"
 install -d -m 0700 -o gex -g gex "$GEX_HOME"
 install -d -m 0700 -o opend -g opend "$OPEND_HOME"
+install -d -m 0750 -o root -g gex "$ETC_GEX_DIR"
 
 # 3. Stage only whitelisted release files with root:root ownership and safe permissions.
 SRC_REAL="$(realpath "$REPO_DIR")"
@@ -150,7 +173,9 @@ if [ "$SRC_REAL" != "$DST_REAL" ]; then
   chmod 0755 \
     "${TMP_APP}/deploy/install.sh" \
     "${TMP_APP}/deploy/metrics.sh" \
-    "${TMP_APP}/deploy/check-opend-config.sh"
+    "${TMP_APP}/deploy/check-opend-config.sh" \
+    "${TMP_APP}/deploy/run-server.sh" \
+    "${TMP_APP}/deploy/gex-heatmap-passwd"
   INSTALL_SRC="$TMP_APP"
 else
   log "Running from ${APP_DIR}; normalizing ownership and permissions"
@@ -159,7 +184,9 @@ else
   chmod 0755 \
     "${APP_DIR}/deploy/install.sh" \
     "${APP_DIR}/deploy/metrics.sh" \
-    "${APP_DIR}/deploy/check-opend-config.sh"
+    "${APP_DIR}/deploy/check-opend-config.sh" \
+    "${APP_DIR}/deploy/run-server.sh" \
+    "${APP_DIR}/deploy/gex-heatmap-passwd"
 fi
 
 # 4. Create (or repair) Python virtualenv and install package with [opend] dependency.
@@ -201,10 +228,13 @@ fi
 chown -R root:root "$VENV_DIR"
 chmod -R u=rwX,go=rX,go-w "$VENV_DIR"
 
-# 5. Verify gex_heatmap.publish entry point before switching app or enabling timers.
-log "Verifying gex_heatmap.publish CLI entry point"
+# 5. Verify both gex_heatmap.publish and gex_heatmap.server entry points before switching app.
+log "Verifying gex_heatmap.publish and gex_heatmap.server CLI entry points"
 if ! "${VENV_DIR}/bin/python" -m gex_heatmap.publish --help >/dev/null 2>&1; then
-  fail "Module gex_heatmap.publish is missing or broken in ${VENV_DIR}. Ensure you are installing a repository revision that includes the publish module."
+  fail "Module gex_heatmap.publish is missing or broken in ${VENV_DIR}. Ensure you are installing a revision that includes the publish module."
+fi
+if ! "${VENV_DIR}/bin/python" -m gex_heatmap.server --help >/dev/null 2>&1; then
+  fail "Module gex_heatmap.server is missing or broken in ${VENV_DIR}. Ensure you are installing a revision that includes the backend server module."
 fi
 
 # Switch staged app into /opt/gex_heatmap/app only after install and verification succeed.
@@ -233,7 +263,7 @@ rm -rf "$WEB_DIR"
 mv "$TMP_WEB" "$WEB_DIR"
 TMP_WEB=""
 
-# 7. Write default config.json only if missing.
+# 7. Write default config.json and server.env only if missing.
 if [ ! -f "$CONFIG_FILE" ]; then
   log "Writing default config to ${CONFIG_FILE}"
   cat > "$CONFIG_FILE" <<'EOF'
@@ -247,40 +277,120 @@ else
   log "Keeping existing ${CONFIG_FILE}"
 fi
 
-# 8. Configure journald size cap.
+if [ ! -f "$SERVER_ENV_FILE" ]; then
+  log "Writing default backend env to ${SERVER_ENV_FILE}"
+  cat > "$SERVER_ENV_FILE" <<'EOF'
+# Space- or comma-separated allowed Origin values for PUT /api/config.
+# Add your public site origin (e.g. https://gex.example.com) when enabling Cloudflare Tunnel.
+GEX_ALLOWED_ORIGINS="http://127.0.0.1:8080"
+EOF
+  chown root:gex "$SERVER_ENV_FILE"
+  chmod 0640 "$SERVER_ENV_FILE"
+else
+  log "Keeping existing ${SERVER_ENV_FILE}"
+fi
+
+# 8. Install gex-heatmap-passwd CLI to /usr/local/bin/.
+log "Installing /usr/local/bin/gex-heatmap-passwd"
+install -m 0755 -o root -g root "${APP_DIR}/deploy/gex-heatmap-passwd" /usr/local/bin/gex-heatmap-passwd
+
+# 9. Configure journald size cap.
 log "Installing journald limit config"
 install -d -m 0755 /etc/systemd/journald.conf.d
 install -m 0644 "${APP_DIR}/deploy/systemd/journald-gex-heatmap.conf" \
   /etc/systemd/journald.conf.d/gex-heatmap.conf
 systemctl restart systemd-journald
 
-# 9. Install systemd unit files (all bound to 127.0.0.1).
+# 10. Install Caddy from Ubuntu official repository and configure site-wide Basic Auth.
+if ! command -v caddy >/dev/null 2>&1; then
+  log "Installing caddy from Ubuntu official repository"
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y caddy
+else
+  log "caddy is already installed ($(caddy version 2>/dev/null || echo unknown))"
+fi
+
+if ! id -u caddy >/dev/null 2>&1; then
+  fail "Expected system user 'caddy' after installing caddy package."
+fi
+
+# Allow caddy to read /var/lib/gex_heatmap/data (0750 gex:gex) without loosening world permissions.
+usermod -aG gex caddy
+
+install -d -m 0755 -o root -g root "$CADDY_SITES_DIR"
+install -d -m 0750 -o root -g caddy "$CADDY_AUTH_DIR"
+if [ -f "$CADDY_AUTH_FILE" ] && [ ! -s "$CADDY_AUTH_FILE" ]; then
+  # Remove empty file so Caddy's glob import resolves to an empty basicauth block (401 for all).
+  rm -f "$CADDY_AUTH_FILE"
+fi
+if [ ! -f "$CADDY_AUTH_FILE" ]; then
+  log "No Basic Auth account configured yet at ${CADDY_AUTH_FILE} (Caddy denies all requests with 401 until gex-heatmap-passwd is run)"
+else
+  log "Keeping existing Basic Auth users file at ${CADDY_AUTH_FILE}"
+fi
+
+install -m 0644 -o root -g root "${APP_DIR}/deploy/caddy/Caddyfile" "${CADDY_DIR}/Caddyfile"
+install -m 0644 -o root -g root "${APP_DIR}/deploy/caddy/gex_heatmap.caddy" "${CADDY_SITES_DIR}/gex_heatmap.caddy"
+
+log "Validating Caddy configuration"
+caddy validate --config "${CADDY_DIR}/Caddyfile" --adapter caddyfile >/dev/null
+
+# 11. Install cloudflared from Cloudflare official APT repository.
+if ! command -v cloudflared >/dev/null 2>&1; then
+  log "Installing cloudflared from Cloudflare official APT repository"
+  if ! command -v curl >/dev/null 2>&1; then
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates
+  fi
+  install -d -m 0755 /usr/share/keyrings
+  curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o "$CLOUDFLARE_KEYRING"
+  chmod 0644 "$CLOUDFLARE_KEYRING"
+  printf 'deb [signed-by=%s] https://pkg.cloudflare.com/cloudflared any main\n' "$CLOUDFLARE_KEYRING" \
+    > "$CLOUDFLARE_APT_LIST"
+  chmod 0644 "$CLOUDFLARE_APT_LIST"
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y cloudflared
+else
+  log "cloudflared is already installed ($(cloudflared --version 2>/dev/null || echo unknown))"
+fi
+
+# 12. Remove deprecated phase-1 gex-web.service and install phase-2 systemd units.
+# Note: never delete files inside /etc/systemd/system/opend.service.d/.
+if systemctl list-unit-files gex-web.service >/dev/null 2>&1 || [ -f /etc/systemd/system/gex-web.service ]; then
+  log "Disabling and removing deprecated gex-web.service"
+  systemctl disable --now gex-web.service 2>/dev/null || true
+  rm -f /etc/systemd/system/gex-web.service
+fi
+
 log "Installing systemd unit files"
 for unit in \
   opend.service \
   gex-publish.service \
   gex-publish.timer \
-  gex-web.service \
+  gex-server.service \
   gex-metrics.service \
-  gex-metrics.timer; do
+  gex-metrics.timer \
+  cloudflared.service; do
   install -m 0644 "${APP_DIR}/deploy/systemd/${unit}" "/etc/systemd/system/${unit}"
 done
 
 systemctl daemon-reload
-systemctl enable --now gex-web.service gex-publish.timer gex-metrics.timer
-systemctl restart gex-web.service
+systemctl enable --now gex-server.service gex-publish.timer gex-metrics.timer
+systemctl restart gex-server.service
+systemctl enable --now caddy.service
+systemctl reload-or-restart caddy.service
 
-# 10. Bounded readiness check: verify 127.0.0.1:8100 is owned by gex-web.service and serves HTTP 200.
-log "Waiting for gex-web.service on 127.0.0.1:8100"
-web_ready=0
+# 13. Bounded readiness check for gex-server.service on 127.0.0.1:8101.
+log "Waiting for gex-server.service on 127.0.0.1:8101"
+server_ready=0
 for _ in $(seq 1 20); do
-  if systemctl is-active --quiet gex-web.service; then
-    web_pid="$(systemctl show -p MainPID --value gex-web.service 2>/dev/null || echo 0)"
-    if [[ "$web_pid" =~ ^[0-9]+$ ]] && [ "$web_pid" -gt 0 ]; then
-      ss_line="$(ss -H -tlnp 'sport = :8100' 2>/dev/null | grep -F "127.0.0.1:8100" | grep -F "pid=${web_pid}," || true)"
+  if systemctl is-active --quiet gex-server.service; then
+    srv_pid="$(systemctl show -p MainPID --value gex-server.service 2>/dev/null || echo 0)"
+    if [[ "$srv_pid" =~ ^[0-9]+$ ]] && [ "$srv_pid" -gt 0 ]; then
+      ss_line="$(ss -H -tlnp 'sport = :8101' 2>/dev/null | grep -F "127.0.0.1:8101" | grep -F "pid=${srv_pid}," || true)"
       if [ -n "$ss_line" ]; then
-        if /usr/bin/python3 -c 'import urllib.request; r = urllib.request.urlopen("http://127.0.0.1:8100/", timeout=2); raise SystemExit(0 if r.status == 200 else 1)' >/dev/null 2>&1; then
-          web_ready=1
+        if /usr/bin/python3 -c 'import urllib.request; r = urllib.request.urlopen("http://127.0.0.1:8101/api/health", timeout=2); raise SystemExit(0 if r.status == 200 else 1)' >/dev/null 2>&1; then
+          server_ready=1
           break
         fi
       fi
@@ -289,11 +399,58 @@ for _ in $(seq 1 20); do
   sleep 0.5
 done
 
-if [ "$web_ready" -ne 1 ]; then
-  fail "gex-web.service failed readiness check on 127.0.0.1:8100 (port may be in use or service crashed). Check: journalctl -u gex-web.service -n 50 --no-pager"
+if [ "$server_ready" -ne 1 ]; then
+  fail "gex-server.service failed readiness check on 127.0.0.1:8101. Check: journalctl -u gex-server.service -n 50 --no-pager"
 fi
 
-# 11. Check OpenD installation (never downloaded automatically; never handles credentials).
+# 14. Bounded readiness check for caddy.service on 127.0.0.1:8080 (must enforce 401 without auth).
+log "Waiting for caddy.service on 127.0.0.1:8080"
+caddy_ready=0
+for _ in $(seq 1 20); do
+  if systemctl is-active --quiet caddy.service; then
+    caddy_pid="$(systemctl show -p MainPID --value caddy.service 2>/dev/null || echo 0)"
+    if [[ "$caddy_pid" =~ ^[0-9]+$ ]] && [ "$caddy_pid" -gt 0 ]; then
+      ss_line="$(ss -H -tlnp 'sport = :8080' 2>/dev/null | grep -F "127.0.0.1:8080" | grep -F "pid=${caddy_pid}," || true)"
+      if [ -n "$ss_line" ]; then
+        if /usr/bin/python3 -c 'import urllib.error, urllib.request
+try:
+    urllib.request.urlopen("http://127.0.0.1:8080/", timeout=2)
+    raise SystemExit(1)
+except urllib.error.HTTPError as e:
+    raise SystemExit(0 if e.code == 401 else 1)
+' >/dev/null 2>&1; then
+          caddy_ready=1
+          break
+        fi
+      fi
+    fi
+  fi
+  sleep 0.5
+done
+
+if [ "$caddy_ready" -ne 1 ]; then
+  fail "caddy.service failed readiness/auth check on 127.0.0.1:8080 (expected HTTP 401 without credentials). Check: journalctl -u caddy.service -n 50 --no-pager"
+fi
+
+# 15. Check cloudflared tunnel token (never read or printed; skip enabling if missing).
+if [ -f "$CLOUDFLARED_TOKEN" ]; then
+  log "Found ${CLOUDFLARED_TOKEN}; enabling cloudflared.service"
+  systemctl enable --now cloudflared.service
+else
+  cat <<'EOF'
+[install] NOTICE: /etc/cloudflared/token not found. Skipping cloudflared.service.
+  Create a remotely-managed Tunnel in the Cloudflare dashboard, save the token to
+  /etc/cloudflared/token (root:root, chmod 0600), and run:
+    systemctl enable --now cloudflared.service
+EOF
+fi
+
+# 16. Check OpenD installation and env file (never downloaded; never reads credentials).
+if [ -d /etc/systemd/system/opend.service.d ] && [ -n "$(ls -A /etc/systemd/system/opend.service.d 2>/dev/null)" ]; then
+  log "NOTICE: Existing drop-in(s) kept under /etc/systemd/system/opend.service.d/."
+  log "  If an older drop-in overrides ExecStart=, you may remove it after verifying opend.service."
+fi
+
 if [ -x "$OPEND_BIN" ]; then
   if [ ! -f "$OPEND_CFG" ]; then
     if [ -f "${OPEND_DIR}/OpenD.xml" ]; then
@@ -303,12 +460,19 @@ if [ -x "$OPEND_BIN" ]; then
   fi
   "${APP_DIR}/deploy/check-opend-config.sh" "$OPEND_CFG"
   chown -R opend:opend "$OPEND_DIR"
-  log "Found OpenD at ${OPEND_BIN} and verified loopback config at ${OPEND_CFG}"
-  if systemctl is-enabled --quiet opend.service 2>/dev/null; then
-    log "opend.service is already enabled; restart it manually if you updated OpenD."
+  if [ ! -f "$OPEND_ENV" ]; then
+    cat <<'EOF'
+[install] NOTICE: /etc/opend/opend.env not found. Skipping opend.service.
+  Create /etc/opend/opend.env (root:root, chmod 0600) with OPEND_LOGIN_ACCOUNT=<account>,
+  complete interactive first login as user 'opend' (see deploy/README.md), then run:
+    systemctl enable --now opend.service
+EOF
+  elif systemctl is-enabled --quiet opend.service 2>/dev/null; then
+    log "Found OpenD, verified loopback config, and /etc/opend/opend.env exists."
+    log "opend.service is already enabled; restart it manually if you updated OpenD or removed old drop-ins."
   else
     cat <<'EOF'
-[install] OpenD binary and loopback config are ready, but opend.service was NOT started automatically.
+[install] OpenD binary, loopback config, and /etc/opend/opend.env are present, but opend.service was NOT started automatically.
   Complete interactive first login as user 'opend' (see deploy/README.md), then run:
     systemctl enable --now opend.service
 EOF
@@ -317,10 +481,15 @@ else
   cat <<'EOF'
 [install] NOTICE: OpenD not found at /opt/opend/FutuOpenD. Skipping opend.service.
   Download the official Ubuntu CLI package from Futu or moomoo, extract it to /opt/opend,
-  ensure /opt/opend/FutuOpenD.xml only binds 127.0.0.1, complete interactive first login,
-  and then enable opend.service. See deploy/README.md for full steps.
+  ensure /opt/opend/FutuOpenD.xml only binds 127.0.0.1, create /etc/opend/opend.env (root 600),
+  complete interactive first login, and then enable opend.service. See deploy/README.md.
 EOF
 fi
 
-log "Installation complete. View the web UI via SSH tunnel:"
-log "  ssh -L 8100:127.0.0.1:8100 <user>@<server>  ->  http://127.0.0.1:8100"
+if [ ! -s "$CADDY_AUTH_FILE" ]; then
+  log "NEXT STEP: Set your website login account before opening the web UI:"
+  log "  sudo gex-heatmap-passwd"
+fi
+
+log "Installation complete. View the web UI locally via SSH tunnel:"
+log "  ssh -L 8080:127.0.0.1:8080 <user>@<server>  ->  http://127.0.0.1:8080"

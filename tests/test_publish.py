@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from gex_heatmap import publish
+from gex_heatmap import _storage, publish
 from test_fetch_opend import _basic_fake_client
 
 
@@ -117,9 +117,9 @@ def test_unreachable_opend_records_failure_and_empty_index(job, monkeypatch):
 @pytest.mark.parametrize("stage", ["write", "fsync"])
 def test_atomic_write_failure_leaves_old_result_and_cleans_temp(tmp_path, monkeypatch, stage):
     out = tmp_path / "result.json"
-    publish._write_json(out, {"previous": True})
+    _storage.write_json(out, {"previous": True})
 
-    open_temp = publish.tempfile.NamedTemporaryFile
+    open_temp = _storage.tempfile.NamedTemporaryFile
 
     def interrupted_open(*args, **kwargs):
         stream = open_temp(*args, **kwargs)
@@ -134,11 +134,11 @@ def test_atomic_write_failure_leaves_old_result_and_cleans_temp(tmp_path, monkey
         return stream
 
     if stage == "write":
-        monkeypatch.setattr(publish.tempfile, "NamedTemporaryFile", interrupted_open)
+        monkeypatch.setattr(_storage.tempfile, "NamedTemporaryFile", interrupted_open)
     else:
-        monkeypatch.setattr(publish.os, "fsync", Mock(side_effect=OSError("simulated fsync failure")))
+        monkeypatch.setattr(_storage.os, "fsync", Mock(side_effect=OSError("simulated fsync failure")))
     with pytest.raises(OSError):
-        publish._write_json(out, {"previous": False})
+        _storage.write_json(out, {"previous": False})
     assert read_json(out) == {"previous": True}
     assert list(tmp_path.iterdir()) == [out]
 

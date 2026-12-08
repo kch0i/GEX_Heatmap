@@ -1,0 +1,156 @@
+"""Serve local health and configuration JSON behind the web server."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import re
+
+from ._storage import EDITABLE_LIMITS, load_config, validate_config, write_json
+
+MAX_BODY = 16 * 1024
+
+
+def reject_constant(_value: str) -> None:
+    raise ValueError("Non-finite constants are not valid JSON")
+
+
+class ApiServer(ThreadingHTTPServer):
+    def __init__(self, port: int, config: Path, data: Path, allowed_origins: list[str]):
+        self.config_path = config
+        self.health_path = data / "health.json"
+        self.allowed_origins = frozenset(allowed_origins)
+        super().__init__(("127.0.0.1", port), ApiHandler)
+
+
+class ApiHandler(BaseHTTPRequestHandler):
+    server: ApiServer
+    timeout = 10
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        allow = ("GET", "HEAD", "PUT") if self.path == "/api/config" else ("GET", "HEAD")
+        if self.command not in allow:
+            self.respond(405, {"error": "Method not allowed"}, allow=", ".join(allow))
+            return False
+        return True
+
+    def respond(self, status: int, data: dict, *, allow: str | None = None) -> None:
+        try:
+            body = json.dumps(data, allow_nan=False).encode("utf-8")
+        except (ValueError, RecursionError) as exc:
+            self.log_error("Could not encode API state (%s)", type(exc).__name__)
+            status = 500
+            body = b'{"error":"Could not encode API state"}'
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        if allow:
+            self.send_header("Allow", allow)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self):
+        try:
+            if self.path == "/api/config":
+                data = {"config": load_config(self.server.config_path), "limits": EDITABLE_LIMITS}
+            elif self.path == "/api/health":
+                try:
+                    text = self.server.health_path.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    data = {"available": False}
+                else:
+                    data = json.loads(text, parse_constant=reject_constant)
+                    if not isinstance(data, dict):
+                        raise ValueError("Expected a health object")
+                data["server_time_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            else:
+                self.respond(404, {"error": "Unknown API route"})
+                return
+        except (OSError, ValueError, RecursionError) as exc:
+            self.log_error("Could not read API state (%s)", type(exc).__name__)
+            self.respond(500, {"error": "Could not read API state"})
+            return
+        self.respond(200, data)
+
+    do_HEAD = do_GET
+
+    def do_PUT(self):
+        origins = self.headers.get_all("Origin", [])
+        if (
+            self.headers.get_all("X-GEX-Request") != ["1"]
+            or [item.lower() for item in self.headers.get_all("Content-Type", [])] != ["application/json"]
+            or len(origins) != 1
+            or origins[0] not in self.server.allowed_origins
+        ):
+            self.respond(403, {"error": "Invalid configuration request headers"})
+            return
+
+        lengths = self.headers.get_all("Content-Length", [])
+        if "Transfer-Encoding" in self.headers or len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+            self.respond(400, {"error": "Expected one Content-Length header"})
+            return
+        digits = lengths[0].lstrip("0") or "0"
+        if len(digits) > len(str(MAX_BODY)) or int(digits) > MAX_BODY:
+            self.respond(413, {"error": "Configuration body exceeds 16 KB"})
+            return
+
+        size = int(digits)
+        body = self.rfile.read(size)
+        try:
+            if len(body) != size:
+                raise ValueError("Incomplete body")
+            requested = json.loads(body.decode("utf-8"), parse_constant=reject_constant)
+        except (ValueError, RecursionError):
+            self.respond(400, {"error": "Expected a complete UTF-8 JSON body"})
+            return
+        if not isinstance(requested, dict) or EDITABLE_LIMITS.keys() - requested.keys():
+            self.respond(400, {"error": "Configuration must include symbols and max_expiries"})
+            return
+
+        path = self.server.config_path
+        try:
+            current = load_config(path)
+        except (OSError, ValueError, RecursionError) as exc:
+            self.log_error("Could not read current configuration (%s)", type(exc).__name__)
+            self.respond(500, {"error": "Could not read current configuration"})
+            return
+        history = {key: current[key] for key in current.keys() - EDITABLE_LIMITS.keys()}
+        try:
+            saved = validate_config(requested | history)
+        except ValueError as exc:
+            self.respond(400, {"error": str(exc)})
+            return
+        try:
+            write_json(path, saved)
+        except OSError as exc:
+            self.log_error("Could not save configuration (%s)", type(exc).__name__)
+            self.respond(500, {"error": "Could not save configuration"})
+            return
+        self.respond(200, saved)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--data", required=True, type=Path)
+    parser.add_argument("--port", default=8101, type=int)
+    parser.add_argument("--allowed-origin", required=True, action="append")
+    args = parser.parse_args(argv)
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+    with ApiServer(args.port, args.config, args.data, args.allowed_origin) as server:
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

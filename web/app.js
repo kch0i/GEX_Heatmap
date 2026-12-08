@@ -6,6 +6,17 @@ const copy = {
   symbol: "标的", view: "视图", colors: "配色", metric: "敞口指标",
   summary: "关键数值", strikeChart: "行权价敞口", heatChart: "到期日热力图",
   quality: "数据质量", notes: "口径与风险",
+  settings: "取数配置", settingsSymbols: "取数标的", maxExpiries: "最多读取到期日数", saveSettings: "保存配置",
+  settingsLoading: "正在读取配置…", backendUnavailable: "后端不可用", configLoadError: "无法读取配置",
+  symbolsHelp: (min, max) => `填写 ${min}–${max} 个不同的美股标的（如 US.SPY），用逗号或空格分隔。`,
+  invalidExpiries: min => `到期日数须为不小于 ${min} 的整数。`,
+  settingsTiming: "改动从下一轮取数开始生效（约 1 分钟）。",
+  savingSettings: "正在保存…", savedSettings: "配置已保存。",
+  saveError: status => status ? `保存失败（HTTP ${status}）。` : "保存失败，无法连接后端。",
+  serverTime: "后端时间（UTC）", lastRun: "取数程序上次运行（UTC）",
+  marketOpen: "常规交易时段", open: "开市", closed: "休市",
+  opend: "OpenD", reachable: "可连接", unreachable: "无法连接",
+  lastSuccess: "上次成功（UTC）", consecutiveFailures: "连续失败次数",
   loading: "正在读取快照…", loadError: "无法读取快照。请检查示例 JSON 和本地 HTTP 服务。",
   noData: "无数据", synthetic: "合成数据", futu_opend: "富途 / moomoo OpenD",
   delay: { unknown: "延迟未知", realtime: "实时", delayed: "延迟行情" },
@@ -313,6 +324,107 @@ async function fetchJson(path) {
   return response.json();
 }
 
+function renderHealth(health, symbols = Object.keys(health.symbols ?? {})) {
+  const state = (value, on, off) => value === true ? on : value === false ? off : copy.noData;
+  byId("server-time").textContent = `${copy.serverTime} · ${health.server_time_utc ?? copy.noData}`;
+  const fields = [
+    [copy.lastRun, health.last_run_utc ?? copy.noData],
+    [copy.marketOpen, state(health.market_open, copy.open, copy.closed)],
+    [copy.opend, state(health.opend_reachable, copy.reachable, copy.unreachable)]
+  ];
+  byId("publish-health").replaceChildren(...fields.map(([label, value]) => metricTile(label, value)));
+  byId("symbol-health").replaceChildren(...symbols.map(symbol => {
+    const record = health.symbols?.[symbol] ?? {};
+    const failures = record.consecutive_failures == null ? copy.noData : integer.format(record.consecutive_failures);
+    return element("li", `${symbol} · ${copy.lastSuccess} ${record.last_success_utc ?? copy.noData} · ${copy.consecutiveFailures} ${failures}`);
+  }));
+}
+
+async function startSettings() {
+  const form = byId("settings-form");
+  const status = byId("settings-status");
+  const symbols = byId("settings-symbols");
+  const expiries = byId("max-expiries");
+  const save = byId("save-settings");
+  let health = {};
+  let current;
+  let limits;
+  const refreshHealth = () => renderHealth(health, current?.symbols);
+  status.textContent = copy.settingsLoading;
+  void fetchJson("/api/health").then(data => {
+    health = data;
+    refreshHealth();
+  }).catch(() => {
+    health = {};
+    refreshHealth();
+  });
+  try {
+    const response = await fetch("/api/config");
+    if (!response.ok) {
+      status.textContent = response.status === 500 ? copy.configLoadError : copy.backendUnavailable;
+      return;
+    }
+    ({ config: current, limits } = await response.json());
+    if (!Array.isArray(current?.symbols) || !limits?.symbols || !limits?.max_expiries) {
+      throw new Error("Unexpected configuration response");
+    }
+  } catch {
+    status.textContent = copy.backendUnavailable;
+    return;
+  }
+  const { min_items: minItems, max_items: maxItems, pattern } = limits.symbols;
+  const minExpiries = limits.max_expiries.min;
+  const symbolPattern = new RegExp(`^(?:${pattern})$`);
+  const help = copy.symbolsHelp(minItems, maxItems);
+  const fill = config => {
+    symbols.value = config.symbols.join(", ");
+    expiries.value = config.max_expiries;
+  };
+  fill(current);
+  refreshHealth();
+  expiries.min = minExpiries;
+  byId("symbols-help").textContent = help;
+  form.hidden = false;
+  status.textContent = "";
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const list = symbols.value.trim().split(/[,，\s]+/).filter(Boolean);
+    if (list.length < minItems || list.length > maxItems || new Set(list).size !== list.length ||
+        !list.every(symbol => symbolPattern.test(symbol))) {
+      status.textContent = help;
+      symbols.focus();
+      return;
+    }
+    const count = expiries.valueAsNumber;
+    if (!Number.isInteger(count) || count < minExpiries) {
+      status.textContent = copy.invalidExpiries(minExpiries);
+      expiries.focus();
+      return;
+    }
+    for (const input of [symbols, expiries, save]) input.disabled = true;
+    status.textContent = copy.savingSettings;
+    try {
+      const response = await fetch("/api/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-GEX-Request": "1" },
+        body: JSON.stringify({ ...current, symbols: list, max_expiries: count })
+      });
+      if (response.ok) {
+        current = await response.json();
+        fill(current);
+        refreshHealth();
+        status.textContent = copy.savedSettings;
+      } else {
+        status.textContent = copy.saveError(response.status);
+      }
+    } catch {
+      status.textContent = copy.saveError();
+    } finally {
+      for (const input of [symbols, expiries, save]) input.disabled = false;
+    }
+  });
+}
+
 async function showSymbol(entry) {
   const sequence = ++loadSequence;
   byId("view").disabled = true;
@@ -374,6 +486,7 @@ function connectTooltip(panel) {
 async function start() {
   document.title = copy.title;
   for (const node of document.querySelectorAll("[data-copy]")) node.textContent = copy[node.dataset.copy];
+  void startSettings();
   byId("sample-banner").textContent = copy.banner;
   byId("dte-note").textContent = copy.dte;
   setOptions("colors", Object.entries(copy.palette));

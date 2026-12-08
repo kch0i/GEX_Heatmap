@@ -67,6 +67,24 @@
         <dl id="quality-values" class="metrics"></dl>
       </section>
     </div>
+    <section class="panel settings" aria-labelledby="settings-title">
+      <div class="panel-head">
+        <h2 id="settings-title" data-copy="settings"></h2>
+        <p id="server-time" class="meta"></p>
+      </div>
+      <p id="settings-status" role="status" class="meta"></p>
+      <form id="settings-form" hidden>
+        <div class="controls settings-controls">
+          <label><span data-copy="settingsSymbols"></span><input id="settings-symbols" type="text" required aria-describedby="symbols-help" spellcheck="false"></label>
+          <label><span data-copy="maxExpiries"></span><input id="max-expiries" type="number" step="1" required></label>
+          <button id="save-settings" type="submit" data-copy="saveSettings"></button>
+        </div>
+        <p id="symbols-help" class="meta"></p>
+        <p class="meta" data-copy="settingsTiming"></p>
+      </form>
+      <dl id="publish-health" class="settings-health"></dl>
+      <ul id="symbol-health" class="settings-symbol-health"></ul>
+    </section>
     <section class="panel notes" aria-labelledby="notes-title">
       <h2 id="notes-title" data-copy="notes"></h2>
       <ul id="method-notes">

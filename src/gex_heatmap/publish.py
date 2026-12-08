@@ -4,83 +4,21 @@ from __future__ import annotations
 import argparse
 from datetime import date, datetime, timezone
 import fcntl
-import gzip
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
 import shutil
 import sys
-import tempfile
 import time
 
+from ._storage import load_config, write_json
 from .core import compute
 from .fetch import fetch_snapshot, open_quote_client
 from .fetch.__main__ import validate_output_path
 from .market_calendar import is_regular_session_open
 from .params import DEFAULT_PARAMS
-
-DEFAULT_CONFIG = {
-    "symbols": ["US.SPY", "US.QQQ"],
-    "max_expiries": 10,
-    "history_every_minutes": 5,
-    "history_retention_days": 30,
-    "history_min_free_gb": 2,
-}
-SYMBOL_PATTERN = re.compile(r"US\.[A-Z]+")
-
-
-def load_config(path: Path) -> dict:
-    config = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(config, dict) or config.keys() - DEFAULT_CONFIG.keys():
-        raise ValueError("Expected a JSON object containing only supported configuration keys")
-
-    config = DEFAULT_CONFIG | config
-    symbols = config["symbols"]
-    if (
-        not isinstance(symbols, list)
-        or not 1 <= len(symbols) <= 5
-        or any(not isinstance(symbol, str) or not SYMBOL_PATTERN.fullmatch(symbol) for symbol in symbols)
-        or len(symbols) != len(set(symbols))
-    ):
-        raise ValueError("symbols must contain 1 to 5 distinct US tickers in US.XXX format")
-
-    for key in ("max_expiries", "history_retention_days"):
-        if type(config[key]) is not int or config[key] < 1:
-            raise ValueError(f"{key} must be a positive integer")
-    history_minutes = config["history_every_minutes"]
-    if type(history_minutes) is not int or not 1 <= history_minutes <= 60:
-        raise ValueError("history_every_minutes must be an integer between 1 and 60")
-    free_gb = config["history_min_free_gb"]
-    if (
-        type(free_gb) not in (int, float)
-        or free_gb < 0
-        or (type(free_gb) is float and not math.isfinite(free_gb))
-    ):
-        raise ValueError("history_min_free_gb must be a finite nonnegative number")
-    return config
-
-
-def _write_json(path: Path, data) -> None:
-    payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
-    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-    temp = Path(stream.name)
-    try:
-        with stream:
-            if path.suffix == ".gz":
-                with gzip.GzipFile(filename="", fileobj=stream, mode="wb") as compressed:
-                    compressed.write(payload.encode("utf-8"))
-            else:
-                stream.write(payload.encode("utf-8"))
-            stream.flush()
-            os.fchmod(stream.fileno(), 0o644)
-            os.fsync(stream.fileno())
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
-
 
 def _log(message: str) -> None:
     print(message, file=sys.stderr)
@@ -202,7 +140,7 @@ def _publish_round(args, out: Path, history: Path | None, now: datetime, health:
                     result = compute(snapshot)
                     del snapshot
                     operation = "publish result"
-                    _write_json(out / f"{symbol}.json", result)
+                    write_json(out / f"{symbol}.json", result)
                 except Exception as exc:
                     _record_failure(state, _error(exc, f"{symbol}: Could not {operation}"))
                     continue
@@ -217,7 +155,7 @@ def _publish_round(args, out: Path, history: Path | None, now: datetime, health:
                 if history_day is not None:
                     try:
                         if _check_history_space(history_day, config, health):
-                            _write_json(history_day / f"{symbol}-{now:%H%M}.json.gz", result)
+                            write_json(history_day / f"{symbol}-{now:%H%M}.json.gz", result, compress=True)
                             _log(f"Archived {symbol} at {now:%H:%M} UTC")
                     except (OSError, ValueError) as exc:
                         health["history_error"] = _error(exc, f"{symbol}: Could not write history")
@@ -236,7 +174,7 @@ def _publish_round(args, out: Path, history: Path | None, now: datetime, health:
                 "file": path.name,
                 "coverage_warn": DEFAULT_PARAMS["coverage_warn"],
             })
-    _write_json(out / "index.json", index)
+    write_json(out / "index.json", index)
     return 0 if successes else 1
 
 
@@ -286,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
                 health["last_error"] = _error(exc, "Could not complete publish round")
                 status = 1
             health["elapsed_seconds"] = round(time.monotonic() - started, 3)
-            _write_json(health_path, health)
+            write_json(health_path, health)
             return status
         finally:
             os.close(directory)

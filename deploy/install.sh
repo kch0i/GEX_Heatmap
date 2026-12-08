@@ -1,0 +1,326 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 022
+
+# Phase 1 installer for GEX_Heatmap (loopback-only services, SSH tunnel access).
+# Safe to re-run: existing verified users, directories, healthy venv, and config.json are preserved.
+
+if [ "${EUID}" -ne 0 ]; then
+  echo "ERROR: deploy/install.sh must be run as root (e.g. sudo bash deploy/install.sh)." >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+OPT_ROOT="/opt/gex_heatmap"
+APP_DIR="${OPT_ROOT}/app"
+VENV_DIR="${OPT_ROOT}/venv"
+WEB_DIR="${OPT_ROOT}/web"
+VAR_DIR="/var/lib/gex_heatmap"
+GEX_HOME="${VAR_DIR}/home"
+DATA_DIR="${VAR_DIR}/data"
+HISTORY_DIR="${VAR_DIR}/history"
+CONFIG_FILE="${VAR_DIR}/config.json"
+
+OPEND_DIR="/opt/opend"
+OPEND_BIN="${OPEND_DIR}/FutuOpenD"
+OPEND_CFG="${OPEND_DIR}/FutuOpenD.xml"
+OPEND_HOME="/var/lib/opend"
+
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+
+TMP_APP=""
+TMP_WEB=""
+
+cleanup() {
+  [ -n "$TMP_APP" ] && rm -rf "$TMP_APP"
+  [ -n "$TMP_WEB" ] && rm -rf "$TMP_WEB"
+}
+trap cleanup EXIT
+
+log() {
+  printf '[install] %s\n' "$*"
+}
+
+fail() {
+  printf '[install] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+ensure_service_user() {
+  local user="$1"
+  local expected_home="$2"
+
+  if ! id -u "$user" >/dev/null 2>&1; then
+    log "Creating system user: ${user} (home=${expected_home})"
+    useradd --system --no-create-home --home-dir "$expected_home" \
+      --shell /usr/sbin/nologin --user-group "$user"
+    return
+  fi
+
+  local passwd_entry primary_group actual_home actual_shell
+  passwd_entry="$(getent passwd "$user" || true)"
+  if [ -z "$passwd_entry" ]; then
+    fail "Could not read passwd entry for existing user: ${user}"
+  fi
+  primary_group="$(id -gn "$user")"
+  actual_home="$(printf '%s' "$passwd_entry" | cut -d: -f6)"
+  actual_shell="$(printf '%s' "$passwd_entry" | cut -d: -f7)"
+
+  if [ "$primary_group" != "$user" ]; then
+    fail "Existing user '${user}' has primary group '${primary_group}', expected '${user}'."
+  fi
+  if [ "$actual_home" != "$expected_home" ]; then
+    fail "Existing user '${user}' has HOME '${actual_home}', expected '${expected_home}'. Fix with: usermod -d ${expected_home} ${user}"
+  fi
+  case "$actual_shell" in
+    /usr/sbin/nologin|/sbin/nologin|/bin/false|/usr/bin/false) ;;
+    *)
+      fail "Existing user '${user}' has login shell '${actual_shell}'; refusing to reuse an interactive account."
+      ;;
+  esac
+  log "Verified existing system user: ${user} (group=${primary_group}, home=${actual_home}, shell=${actual_shell})"
+}
+
+if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+  fail "Python interpreter not found: ${PYTHON_BIN}. Install python3 or set PYTHON_BIN."
+fi
+
+if ! command -v systemctl >/dev/null 2>&1; then
+  fail "systemctl not found. This installer requires systemd."
+fi
+
+if ! command -v ss >/dev/null 2>&1; then
+  fail "ss (iproute2) not found; required to verify loopback service binding."
+fi
+
+# 1. Create or verify dedicated system users (no login shell, fixed HOME).
+ensure_service_user gex "$GEX_HOME"
+ensure_service_user opend "$OPEND_HOME"
+
+# 2. Create runtime directories with explicit ownership and permissions.
+install -d -m 0755 "$OPT_ROOT"
+install -d -m 0750 -o gex -g gex "$VAR_DIR" "$DATA_DIR" "$HISTORY_DIR"
+install -d -m 0700 -o gex -g gex "$GEX_HOME"
+install -d -m 0700 -o opend -g opend "$OPEND_HOME"
+
+# 3. Stage only whitelisted release files with root:root ownership and safe permissions.
+SRC_REAL="$(realpath "$REPO_DIR")"
+DST_REAL="$(realpath -m "$APP_DIR")"
+INSTALL_SRC="$APP_DIR"
+
+if [ "$SRC_REAL" != "$DST_REAL" ]; then
+  log "Staging release files from ${REPO_DIR}"
+  TMP_APP="${OPT_ROOT}/app.staging.$$"
+  rm -rf "$TMP_APP"
+  mkdir -p "$TMP_APP"
+
+  if [ -e "${REPO_DIR}/.git" ] && command -v git >/dev/null 2>&1; then
+    # Only copy git-tracked release files so untracked local files (e.g. .env) are never copied.
+    # Pass safe.directory so running under sudo on a non-root checkout does not fail.
+    git -c "safe.directory=${REPO_DIR}" -C "$REPO_DIR" ls-files -z -- \
+      pyproject.toml README.md LICENSE src web deploy | \
+      tar -C "$REPO_DIR" --null --files-from=- \
+        --exclude='web/data' --exclude='web/data/*' \
+        -cf - | \
+      tar --no-same-owner --no-same-permissions -C "$TMP_APP" -xf -
+  else
+    release_items=()
+    for candidate in pyproject.toml README.md LICENSE src web deploy; do
+      if [ -e "${REPO_DIR}/${candidate}" ]; then
+        release_items+=("$candidate")
+      fi
+    done
+    if [ "${#release_items[@]}" -eq 0 ]; then
+      fail "No release files found in ${REPO_DIR}."
+    fi
+    tar -C "$REPO_DIR" \
+      --exclude='.*' \
+      --exclude='__pycache__' \
+      --exclude='*.pyc' \
+      --exclude='web/data' \
+      --exclude='web/data/*' \
+      -cf - "${release_items[@]}" | \
+      tar --no-same-owner --no-same-permissions -C "$TMP_APP" -xf -
+  fi
+
+  chown -R root:root "$TMP_APP"
+  chmod -R u=rwX,go=rX,go-w "$TMP_APP"
+  chmod 0755 \
+    "${TMP_APP}/deploy/install.sh" \
+    "${TMP_APP}/deploy/metrics.sh" \
+    "${TMP_APP}/deploy/check-opend-config.sh"
+  INSTALL_SRC="$TMP_APP"
+else
+  log "Running from ${APP_DIR}; normalizing ownership and permissions"
+  chown -R root:root "$APP_DIR"
+  chmod -R u=rwX,go=rX,go-w "$APP_DIR"
+  chmod 0755 \
+    "${APP_DIR}/deploy/install.sh" \
+    "${APP_DIR}/deploy/metrics.sh" \
+    "${APP_DIR}/deploy/check-opend-config.sh"
+fi
+
+# 4. Create (or repair) Python virtualenv and install package with [opend] dependency.
+PY_VER="$("$PYTHON_BIN" --version 2>&1 || true)"
+log "Using ${PYTHON_BIN} (${PY_VER})"
+
+venv_healthy=0
+if [ -x "${VENV_DIR}/bin/python" ] && "${VENV_DIR}/bin/python" -m pip --version >/dev/null 2>&1; then
+  venv_healthy=1
+fi
+
+if [ "$venv_healthy" -eq 0 ]; then
+  if [ -e "$VENV_DIR" ]; then
+    log "Existing virtualenv at ${VENV_DIR} is incomplete (python or pip unusable); rebuilding"
+    rm -rf "$VENV_DIR"
+  else
+    log "Creating virtualenv at ${VENV_DIR}"
+  fi
+  if ! "$PYTHON_BIN" -m venv "$VENV_DIR"; then
+    fail "Failed to create virtualenv with ${PYTHON_BIN}. On Ubuntu, run: apt-get update && apt-get install -y python3-venv"
+  fi
+else
+  log "Reusing healthy virtualenv at ${VENV_DIR}"
+fi
+
+VENV_PY_VER="$("${VENV_DIR}/bin/python" --version 2>&1 || true)"
+log "Installing gex_heatmap[opend] into ${VENV_DIR} (${VENV_PY_VER})"
+if ! "${VENV_DIR}/bin/python" -m pip install --no-input "${INSTALL_SRC}[opend]"; then
+  cat >&2 <<EOF
+[install] ERROR: pip install failed for ${INSTALL_SRC}[opend] under ${VENV_PY_VER}.
+  - If this Ubuntu release ships a very new Python version without prebuilt wheels
+    for numpy, scipy, exchange_calendars, or futu-api, either install build tools
+    (build-essential, python3-dev) or remove ${VENV_DIR} and re-run with a supported
+    Python 3.11-3.13 interpreter via PYTHON_BIN=/usr/bin/python3.12.
+EOF
+  exit 1
+fi
+
+chown -R root:root "$VENV_DIR"
+chmod -R u=rwX,go=rX,go-w "$VENV_DIR"
+
+# 5. Verify gex_heatmap.publish entry point before switching app or enabling timers.
+log "Verifying gex_heatmap.publish CLI entry point"
+if ! "${VENV_DIR}/bin/python" -m gex_heatmap.publish --help >/dev/null 2>&1; then
+  fail "Module gex_heatmap.publish is missing or broken in ${VENV_DIR}. Ensure you are installing a repository revision that includes the publish module."
+fi
+
+# Switch staged app into /opt/gex_heatmap/app only after install and verification succeed.
+if [ -n "$TMP_APP" ]; then
+  rm -rf "$APP_DIR"
+  mv "$TMP_APP" "$APP_DIR"
+  TMP_APP=""
+fi
+
+# 6. Prepare static web root (/opt/gex_heatmap/web) owned by root:root with data symlink.
+log "Updating static web root at ${WEB_DIR}"
+TMP_WEB="${OPT_ROOT}/web.staging.$$"
+rm -rf "$TMP_WEB"
+mkdir -p "$TMP_WEB"
+for item in "${APP_DIR}/web"/*; do
+  base="$(basename "$item")"
+  if [ "$base" = "data" ]; then
+    continue
+  fi
+  cp -R --no-preserve=ownership,mode "$item" "${TMP_WEB}/${base}"
+done
+chown -R root:root "$TMP_WEB"
+chmod -R u=rwX,go=rX,go-w "$TMP_WEB"
+ln -sfn "$DATA_DIR" "${TMP_WEB}/data"
+rm -rf "$WEB_DIR"
+mv "$TMP_WEB" "$WEB_DIR"
+TMP_WEB=""
+
+# 7. Write default config.json only if missing.
+if [ ! -f "$CONFIG_FILE" ]; then
+  log "Writing default config to ${CONFIG_FILE}"
+  cat > "$CONFIG_FILE" <<'EOF'
+{
+  "symbols": ["US.SPY", "US.QQQ"]
+}
+EOF
+  chown gex:gex "$CONFIG_FILE"
+  chmod 0640 "$CONFIG_FILE"
+else
+  log "Keeping existing ${CONFIG_FILE}"
+fi
+
+# 8. Configure journald size cap.
+log "Installing journald limit config"
+install -d -m 0755 /etc/systemd/journald.conf.d
+install -m 0644 "${APP_DIR}/deploy/systemd/journald-gex-heatmap.conf" \
+  /etc/systemd/journald.conf.d/gex-heatmap.conf
+systemctl restart systemd-journald
+
+# 9. Install systemd unit files (all bound to 127.0.0.1).
+log "Installing systemd unit files"
+for unit in \
+  opend.service \
+  gex-publish.service \
+  gex-publish.timer \
+  gex-web.service \
+  gex-metrics.service \
+  gex-metrics.timer; do
+  install -m 0644 "${APP_DIR}/deploy/systemd/${unit}" "/etc/systemd/system/${unit}"
+done
+
+systemctl daemon-reload
+systemctl enable --now gex-web.service gex-publish.timer gex-metrics.timer
+systemctl restart gex-web.service
+
+# 10. Bounded readiness check: verify 127.0.0.1:8100 is owned by gex-web.service and serves HTTP 200.
+log "Waiting for gex-web.service on 127.0.0.1:8100"
+web_ready=0
+for _ in $(seq 1 20); do
+  if systemctl is-active --quiet gex-web.service; then
+    web_pid="$(systemctl show -p MainPID --value gex-web.service 2>/dev/null || echo 0)"
+    if [[ "$web_pid" =~ ^[0-9]+$ ]] && [ "$web_pid" -gt 0 ]; then
+      ss_line="$(ss -H -tlnp 'sport = :8100' 2>/dev/null | grep -F "127.0.0.1:8100" | grep -F "pid=${web_pid}," || true)"
+      if [ -n "$ss_line" ]; then
+        if /usr/bin/python3 -c 'import urllib.request; r = urllib.request.urlopen("http://127.0.0.1:8100/", timeout=2); raise SystemExit(0 if r.status == 200 else 1)' >/dev/null 2>&1; then
+          web_ready=1
+          break
+        fi
+      fi
+    fi
+  fi
+  sleep 0.5
+done
+
+if [ "$web_ready" -ne 1 ]; then
+  fail "gex-web.service failed readiness check on 127.0.0.1:8100 (port may be in use or service crashed). Check: journalctl -u gex-web.service -n 50 --no-pager"
+fi
+
+# 11. Check OpenD installation (never downloaded automatically; never handles credentials).
+if [ -x "$OPEND_BIN" ]; then
+  if [ ! -f "$OPEND_CFG" ]; then
+    if [ -f "${OPEND_DIR}/OpenD.xml" ]; then
+      fail "Found ${OPEND_DIR}/OpenD.xml but ${OPEND_CFG} is missing. Symlink it with: ln -s ${OPEND_DIR}/OpenD.xml ${OPEND_CFG}"
+    fi
+    fail "Found ${OPEND_BIN} but ${OPEND_CFG} is missing. Place your OpenD XML config at ${OPEND_CFG} and re-run."
+  fi
+  "${APP_DIR}/deploy/check-opend-config.sh" "$OPEND_CFG"
+  chown -R opend:opend "$OPEND_DIR"
+  log "Found OpenD at ${OPEND_BIN} and verified loopback config at ${OPEND_CFG}"
+  if systemctl is-enabled --quiet opend.service 2>/dev/null; then
+    log "opend.service is already enabled; restart it manually if you updated OpenD."
+  else
+    cat <<'EOF'
+[install] OpenD binary and loopback config are ready, but opend.service was NOT started automatically.
+  Complete interactive first login as user 'opend' (see deploy/README.md), then run:
+    systemctl enable --now opend.service
+EOF
+  fi
+else
+  cat <<'EOF'
+[install] NOTICE: OpenD not found at /opt/opend/FutuOpenD. Skipping opend.service.
+  Download the official Ubuntu CLI package from Futu or moomoo, extract it to /opt/opend,
+  ensure /opt/opend/FutuOpenD.xml only binds 127.0.0.1, complete interactive first login,
+  and then enable opend.service. See deploy/README.md for full steps.
+EOF
+fi
+
+log "Installation complete. View the web UI via SSH tunnel:"
+log "  ssh -L 8100:127.0.0.1:8100 <user>@<server>  ->  http://127.0.0.1:8100"

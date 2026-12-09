@@ -11,7 +11,7 @@ from gex_heatmap import _storage, server
 
 ORIGIN = "https://gex.example.test"
 HEADERS = {"Content-Type": "application/json", "X-GEX-Request": "1", "Origin": ORIGIN}
-EDIT = {"symbols": ["US.IWM"], "max_expiries": 3}
+EDIT = {"symbols": ["US.SPY"], "max_expiries": 3}
 
 
 @pytest.fixture
@@ -48,7 +48,7 @@ def test_loopback_config_and_health(api):
         "history_retention_days": 7, "history_min_free_gb": 2,
     }
     assert body["limits"]["symbols"]["max_items"] == 5
-    assert body["limits"]["max_expiries"] == {"min": 1}
+    assert body["limits"]["max_expiries"] == {"min": 1, "max": 20}
 
     status, _, body = request(api, "GET", "/api/health")
     assert status == 200
@@ -107,7 +107,7 @@ def test_other_write_methods_are_rejected(api, method, route):
 @pytest.mark.parametrize("body", [
     b"{", b'{"symbols":["US.IWM"]}', b'{"symbols":["IWM"],"max_expiries":3}',
     b'{"symbols":["US.IWM"],"max_expiries":true}', b'{"symbols":["US.IWM"],"max_expiries":0}',
-    b'{"symbols":["US.IWM"],"max_expiries":3,"unknown":1}',
+    b'{"symbols":["US.IWM"],"max_expiries":3,"unknown":1}', b'{"symbols":["US.IWM"],"max_expiries":3}',
 ])
 def test_invalid_configuration_leaves_existing_file(api, body):
     before = api.config_path.read_bytes()

@@ -21,7 +21,9 @@ from ._storage import DEFAULT_CONFIG, load_config, write_json
 from .core import compute
 from .fetch import fetch_snapshot, open_quote_client
 from .fetch.__main__ import validate_output_path
-from .market_calendar import SESSION_TABLE_VERSION, is_regular_session_open, option_session_details
+from .market_calendar import (
+    SESSION_TABLE_VERSION, is_regular_session_open, option_session_details, underlying_quote_session,
+)
 from .params import DEFAULT_PARAMS, snapshot_params
 
 
@@ -45,13 +47,19 @@ def _timestamp(value: datetime) -> str:
     return value.isoformat().replace("+00:00", "Z")
 
 
-def _previous_symbols(path: Path) -> dict:
+def _previous_health(path: Path) -> dict:
     try:
         health = json.loads(path.read_text(encoding="utf-8"))
         symbols = health["symbols"]
         if not isinstance(symbols, dict):
             raise ValueError("Expected per-symbol state")
-        return symbols
+        if "last_publish_utc" not in health:
+            health["last_publish_utc"] = max(
+                (state["last_success_utc"] for state in symbols.values()
+                 if isinstance(state, dict) and isinstance(state.get("last_success_utc"), str)),
+                key=datetime.fromisoformat, default=None,
+            )
+        return health
     except FileNotFoundError:
         return {}
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -88,11 +96,16 @@ def _check_history_space(root: Path, config: dict, health: dict) -> bool:
     return not health["history_paused"]
 
 
+class _PublishStopped(Exception):
+    """Shutdown interrupted a quote request before it was sent."""
+
+
 class _RequestBudget:
     limits = {"get_market_snapshot": 60, "get_option_chain": 10, "get_option_expiration_date": 60}
-    window = 30.1
+    window = 31
 
-    def __init__(self):
+    def __init__(self, stop):
+        self.stop = stop
         self.recent = {api: deque() for api in self.limits}
         self.start_round()
 
@@ -105,15 +118,21 @@ class _RequestBudget:
             calls.popleft()
         while len(calls) >= self.limits[api]:
             delay = calls[0] + self.window - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
+            if delay > 0 and self.stop.wait(delay):
+                raise _PublishStopped
             calls.popleft()
+        if self.stop.is_set():
+            raise _PublishStopped
         calls.append(time.monotonic())
         self.counts[api] += 1
 
     def interval(self, requested):
-        return max(requested, *(math.ceil(self.window * count / self.limits[api])
-                                for api, count in self.counts.items()))
+        for api, count in self.counts.items():
+            if count:
+                limit = self.limits[api]
+                interval = self.window / (limit // count) if count <= limit else self.window * count / limit
+                requested = max(requested, math.ceil(interval))
+        return requested
 
 
 class _QuoteConnection:
@@ -159,14 +178,14 @@ def _publish_round(args, out, history, now, health, connection, chain_cache, bud
     for symbol in config["symbols"]:
         old = previous.get(symbol)
         prior = old if isinstance(old, dict) else {}
-        session, buffer, trading_day = option_session_details(symbol, now, config["close_buffer_minutes"])
+        session, trading_day = option_session_details(symbol, now, config["close_buffer_minutes"])
         fetching = (
-            args.force or buffer or session in ("regular", "extended")
+            args.force or session in ("regular", "extended", "close_buffer")
             or (session == "premarket" and config["fetch_premarket"])
             or (session == "overnight" and config["fetch_overnight"])
         )
         if fetching:
-            active[symbol] = ("buffer" if buffer else session, trading_day)
+            active[symbol] = trading_day
         states[symbol] = {
             "session": session,
             "fetching": fetching,
@@ -177,7 +196,8 @@ def _publish_round(args, out, history, now, health, connection, chain_cache, bud
             "last_error": prior.get("last_error"),
         }
     if not active:
-        if previous.keys() != states.keys():
+        connection.close()
+        if list(previous) != list(states):
             _publish_index(out, states)
         return 0
 
@@ -197,6 +217,9 @@ def _publish_round(args, out, history, now, health, connection, chain_cache, bud
             history_day = None
 
     successes = 0
+    if budget.stop.is_set():
+        return 0
+    spot_session = underlying_quote_session(now)
     try:
         client = connection.get(args)
     except Exception as exc:
@@ -207,7 +230,9 @@ def _publish_round(args, out, history, now, health, connection, chain_cache, bud
     else:
         health["opend_reachable"] = True
         pending = iter(active.items())
-        for symbol, (session, trading_day) in pending:
+        for symbol, trading_day in pending:
+            if budget.stop.is_set():
+                break
             state = states[symbol]
             operation = "fetch snapshot"
             try:
@@ -218,7 +243,7 @@ def _publish_round(args, out, history, now, health, connection, chain_cache, bud
                     overrides["q"] = config["q"][symbol]
                 snapshot = fetch_snapshot(
                     client, symbol, max_expiries=config["max_expiries"],
-                    params=snapshot_params(symbol, **overrides), session=session,
+                    params=snapshot_params(symbol, **overrides), session=spot_session,
                     chain_cache=chain_cache, trading_day=trading_day,
                     before_request=budget,
                     **({"batch_interval": 0, "chain_interval": 0} if args.loop else {}),
@@ -229,6 +254,8 @@ def _publish_round(args, out, history, now, health, connection, chain_cache, bud
                 del snapshot
                 operation = "publish result"
                 write_json(out / f"{symbol}.json", result)
+            except _PublishStopped:
+                break
             except Exception as exc:
                 _record_failure(state, _error(exc, f"{symbol}: Could not {operation}"))
                 if operation == "fetch snapshot" and (
@@ -241,8 +268,9 @@ def _publish_round(args, out, history, now, health, connection, chain_cache, bud
                     break
                 continue
             successes += 1
+            health["last_publish_utc"] = _timestamp(_utc_now())
             state.update(
-                last_success_utc=_timestamp(_utc_now()), consecutive_failures=0,
+                last_success_utc=health["last_publish_utc"], consecutive_failures=0,
                 last_error=None, spot_source=source,
             )
             _log(f"Published {symbol}")
@@ -317,11 +345,11 @@ def main(argv: list[str] | None = None) -> int:
 def _run(args, out, history):
     stop = Event()
     previous_handler = signal.signal(signal.SIGTERM, lambda *_: stop.set()) if args.loop else None
-    budget = _RequestBudget()
+    budget = _RequestBudget(stop)
     connection = _QuoteConnection()
     chain_cache = {} if args.loop else None
     health_path = out / "health.json"
-    symbols = _previous_symbols(health_path)
+    previous = _previous_health(health_path)
     try:
         while not stop.is_set():
             budget.start_round()
@@ -331,7 +359,8 @@ def _run(args, out, history):
                 "last_run_utc": _timestamp(now),
                 "market_open": None,
                 "opend_reachable": None,
-                "symbols": symbols,
+                "symbols": previous.get("symbols", {}),
+                "last_publish_utc": previous.get("last_publish_utc"),
                 "refresh_seconds": DEFAULT_CONFIG["refresh_seconds"],
                 "last_error": None,
                 "history_paused": False,
@@ -351,7 +380,7 @@ def _run(args, out, history):
             if health["round_overrun"]:
                 _log(f"Publish round exceeded {effective}s")
             write_json(health_path, health)
-            symbols = health["symbols"]
+            previous = health
             if not args.loop:
                 return status
             if not stop.is_set():

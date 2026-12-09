@@ -12,7 +12,6 @@ HEADER="utc_time,mem_total_kb,mem_available_kb,swap_used_kb,root_avail_gib,opend
 mkdir -p "$(dirname "$METRICS_FILE")"
 
 # Rotate when existing file exceeds MAX_BYTES (default 20 MB) OR has an outdated header
-# (e.g. upgrading from the 10-column phase-1 schema to the 13-column phase-2 schema).
 if [ -f "$METRICS_FILE" ]; then
   rotate_needed=0
   file_size=$(stat -c '%s' "$METRICS_FILE" 2>/dev/null || echo 0)

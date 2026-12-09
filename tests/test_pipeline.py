@@ -70,7 +70,7 @@ def test_per_symbol_close_buffer_and_parameter_overrides(job, monkeypatch):
     monkeypatch.setattr(publish, "_utc_now", lambda: datetime.fromisoformat("2026-12-07T21:15:00Z"))
     assert publish.main(argv) == 0
     states = read_json(out / "health.json")["symbols"]
-    assert states["US.SPY"]["session"] == "closed"
+    assert states["US.SPY"]["session"] == "close_buffer"
     assert states["US.SPY"]["fetching"] is True
     assert states["US.COST"]["fetching"] is False
     assert states["US.COST"]["last_error"] is None
@@ -99,9 +99,9 @@ def test_optional_sessions(job, monkeypatch, symbol, time, key):
 
 @pytest.mark.parametrize(("session", "quotes", "expected"), [
     ("regular", {"after_price": 501}, ("last_price", 500)),
-    ("extended", {"after_price": 501}, ("after_price", 501)),
-    ("buffer", {"after_price": 501, "after_volume": 0}, ("last_price", 500)),
-    ("overnight", {"after_price": 501, "overnight_price": 502}, ("after_price", 501)),
+    ("after_hours", {"after_price": 501}, ("after_price", 501)),
+    ("after_hours", {"after_price": 501, "after_volume": 0}, ("last_price", 500)),
+    ("after_hours", {"after_price": 501, "overnight_price": 502}, ("after_price", 501)),
     ("premarket", {"pre_price": 503, "pre_volume": 10}, ("pre_price", 503)),
     ("premarket", {"pre_price": "N/A"}, ("last_price", 500)),
 ])
@@ -134,19 +134,20 @@ def test_chain_cache_refreshes_by_age_date_and_config(monkeypatch):
 def test_budget_spans_rounds(monkeypatch):
     now = [0.0]
     monkeypatch.setattr(publish.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(publish.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
-    budget = publish._RequestBudget()
+    stop = Mock(wraps=publish.Event())
+    stop.wait.side_effect = lambda seconds: now.__setitem__(0, now[0] + seconds)
+    budget = publish._RequestBudget(stop)
     for _ in range(55):
         budget("get_market_snapshot")
-    assert budget.interval(15) == 28
+    assert budget.interval(15) == 31
     budget.start_round()
     now[0] = 28
     for _ in range(6):
         budget("get_market_snapshot")
-    assert now[0] == 30.1
+    assert now[0] == 31
     for _ in range(11):
         budget("get_option_chain")
-    assert now[0] == 60.2
+    assert now[0] == 62
 
 
 def test_loop_reloads_config_reuses_client_reconnects_and_drains_sigterm(job, monkeypatch):
@@ -222,3 +223,119 @@ def test_publisher_excludes_another_writer_before_connecting(job):
         connect.assert_not_called()
     finally:
         os.close(directory)
+
+
+@pytest.mark.parametrize(("instant", "option_label"), [
+    ("2026-12-07T21:04:00Z", "regular"),
+    ("2026-12-24T18:04:00Z", "regular"),
+    ("2026-12-07T21:17:00Z", "close_buffer"),
+])
+def test_spy_uses_after_price_from_stock_close(job, monkeypatch, instant, option_label):
+    config, out, _, argv, client, _ = job
+    config.write_text('{"symbols":["US.SPY"]}', encoding="utf-8")
+    monkeypatch.setattr(publish, "_utc_now", lambda: datetime.fromisoformat(instant))
+    original = client.get_market_snapshot
+    monkeypatch.setattr(client, "get_market_snapshot", lambda codes: (
+        (0, [{"last_price": 500, "after_price": 501}]) if codes == ["US.SPY"] else original(codes)
+    ))
+    assert publish.main(argv) == 0
+    assert read_json(out / "US.SPY.json")["spot"] == 501
+    health = read_json(out / "health.json")
+    assert health["symbols"]["US.SPY"]["session"] == option_label
+    assert health["symbols"]["US.SPY"]["spot_source"] == "after_price"
+    assert health["last_publish_utc"] == health["symbols"]["US.SPY"]["last_success_utc"]
+
+
+def test_config_schema_drives_validation_and_returns_fresh_defaults():
+    schema = _storage.CONFIG_SCHEMA
+    assert len(schema) == 12
+    assert schema.keys() == _storage.DEFAULT_CONFIG.keys()
+    minimum = schema["refresh_seconds"]["min"]
+    assert _storage.validate_config({"refresh_seconds": minimum})["refresh_seconds"] == minimum
+    with pytest.raises(ValueError, match="refresh_seconds"):
+        _storage.validate_config({"refresh_seconds": minimum - 1})
+    with pytest.raises(ValueError, match="q.*US.IWM"):
+        _storage.validate_config({"symbols": ["US.IWM"]})
+    assert _storage.validate_config({"symbols": ["US.IWM"], "q": {"US.IWM": 0}})["q"] == {"US.IWM": 0}
+    first = _storage.validate_config({})
+    first["symbols"].clear()
+    first["q"]["US.SPY"] = 0
+    assert _storage.validate_config({}) == _storage.DEFAULT_CONFIG
+    assert _storage.validate_config({})["symbols"] == ["US.SPY", "US.QQQ"]
+    assert not _storage.validate_config({})["q"]
+
+
+def test_publish_timestamp_survives_failed_and_closed_rounds(job, monkeypatch):
+    _, out, _, argv, _, connect = job
+    assert publish.main(argv) == 0
+    before = read_json(out / "health.json")["last_publish_utc"]
+    connect.side_effect = ConnectionError("offline")
+    monkeypatch.setattr(publish, "_utc_now", lambda: datetime.fromisoformat("2026-12-07T15:25:00Z"))
+    assert publish.main(argv) == 1
+    assert read_json(out / "health.json")["last_publish_utc"] == before
+    monkeypatch.setattr(publish, "_utc_now", lambda: datetime.fromisoformat("2026-12-07T22:00:00Z"))
+    assert publish.main(argv) == 0
+    health = read_json(out / "health.json")
+    assert health["last_publish_utc"] == before
+    assert health["last_run_utc"] == "2026-12-07T22:00:00Z"
+
+
+def test_shutdown_interrupts_budget_wait_without_counting_a_new_request(monkeypatch):
+    stop = Mock(wraps=publish.Event())
+    monkeypatch.setattr(publish.time, "monotonic", lambda: 0)
+    budget = publish._RequestBudget(stop)
+    for _ in range(10):
+        budget("get_option_chain")
+
+    def interrupt(_):
+        stop.set()
+        return True
+
+    stop.wait.side_effect = interrupt
+    with pytest.raises(publish._PublishStopped):
+        budget("get_option_chain")
+    stop.wait.assert_called_once_with(31)
+    assert budget.counts["get_option_chain"] == 10
+    assert budget.interval(15) == 31
+
+
+def test_stop_finishes_current_write_without_starting_next_symbol(job, monkeypatch):
+    _, out, _, argv, client, _ = job
+    original = publish.write_json
+
+    def write(path, data, **kwargs):
+        if path.name == "US.SPY.json":
+            os.kill(os.getpid(), signal.SIGTERM)
+        original(path, data, **kwargs)
+
+    monkeypatch.setattr(publish, "write_json", write)
+    assert publish.main([*argv, "--loop"]) == 0
+    assert (out / "US.SPY.json").is_file()
+    assert not (out / "US.QQQ.json").exists()
+    assert read_json(out / "health.json")["symbols"]["US.QQQ"]["consecutive_failures"] == 0
+    client.close.assert_called_once()
+
+
+def test_loop_releases_connection_when_all_symbols_close(job, monkeypatch):
+    _, out, _, argv, client, connect = job
+    now = [datetime.fromisoformat("2026-12-07T15:05:00Z")]
+    monkeypatch.setattr(publish, "_utc_now", lambda: now[0])
+    original = publish.write_json
+
+    def write(path, data, **kwargs):
+        original(path, data, **kwargs)
+        if path.name != "health.json":
+            return
+        if data["market_open"]:
+            now[0] = datetime.fromisoformat("2026-12-07T22:00:00Z")
+        else:
+            client.close.assert_called_once()
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    event = Mock(wraps=publish.Event())
+    event.wait.return_value = False
+    monkeypatch.setattr(publish, "Event", lambda: event)
+    monkeypatch.setattr(publish, "write_json", write)
+    assert publish.main([*argv, "--loop"]) == 0
+    assert read_json(out / "health.json")["opend_reachable"] is None
+    connect.assert_called_once()

@@ -243,8 +243,7 @@ def _load_chain(client, symbol, max_expiries, sleep, chain_interval, before_requ
 
 
 def _spot(spot_row, session):
-    field = {"premarket": "pre_price", "extended": "after_price",
-             "overnight": "after_price", "buffer": "after_price"}.get(session, "last_price")
+    field = {"premarket": "pre_price", "after_hours": "after_price"}.get(session, "last_price")
     price = _to_float(spot_row.get(field))
     volume_field = {"pre_price": "pre_volume", "after_price": "after_volume"}.get(field)
     volume = _to_float(spot_row.get(volume_field)) if volume_field else None

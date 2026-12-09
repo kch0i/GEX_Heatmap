@@ -62,7 +62,10 @@ def test_web_full_settings_safe_dom_and_refresh_pause():
     assert "dataRefreshInFlight" in js
     assert "healthRefreshInFlight" in js
     assert "clearDisplayedSymbols" in js
+    assert "++loadSequence" in js
+    assert "indexSequence" in js
     assert "snapshotFetchFailed" in js
+    assert "staleHealth" in js and "后台未更新" in js
     assert "last_publish_utc" in js
     assert "effective_refresh_seconds" in js
     assert "允许取数" in js and "未启用取数" in js
@@ -149,6 +152,21 @@ const closedSession = app.evaluateStale({
 });
 assert.strictEqual(closedSession.stale, false);
 
+// Frozen closed health (publisher stopped) must trigger health_stale ("后台未更新")!
+const frozenClosedHealth = app.evaluateStale({
+  nowMs: baseMs,
+  refreshSeconds: 30,
+  health: {
+    last_run_utc: "2026-12-09T18:00:00Z",
+    symbols: { "US.SPY": { fetching: false } }
+  },
+  snapshot: { symbol: "US.SPY", data_source: "futu_opend", fetch_finished_utc: "2026-12-09T10:00:00Z" }
+});
+assert.strictEqual(frozenClosedHealth.stale, true);
+assert.strictEqual(frozenClosedHealth.reason, "health_stale");
+assert.strictEqual(frozenClosedHealth.thresholdSeconds, 90);
+assert(app.copy.staleHealth(7200, 90, 30, "配置间隔").includes("后台未更新"));
+
 const noInterval = app.evaluateStale({ nowMs: baseMs, refreshSeconds: null, health: {}, snapshot: null });
 assert.strictEqual(noInterval.stale, false);
 
@@ -210,7 +228,32 @@ const pendingStale = app.evaluateStale({
 });
 assert.strictEqual(pendingStale.stale, true);
 assert.strictEqual(pendingStale.thresholdSeconds, 45);
-console.log(JSON.stringify({ ok: true }));
+
+// Config body timeout must reject rather than returning { ok: true, body: null }.
+(async () => {
+  global.fetch = (_url, opts) => Promise.resolve({
+    ok: true,
+    status: 200,
+    json: () => new Promise((_resolve, reject) => {
+      opts.signal.addEventListener("abort", () => {
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+    })
+  });
+  let threw = false;
+  try {
+    await app.fetchResponseJson("/api/config", { method: "PUT" }, 25);
+  } catch (err) {
+    threw = err && err.name === "AbortError";
+  }
+  assert.strictEqual(threw, true);
+  console.log(JSON.stringify({ ok: true }));
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
 """
     result = subprocess.run(
         [node, "-e", script, str(WEB / "app.js")],

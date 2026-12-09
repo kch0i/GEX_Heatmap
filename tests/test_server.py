@@ -11,7 +11,7 @@ from gex_heatmap import _storage, server
 
 ORIGIN = "https://gex.example.test"
 HEADERS = {"Content-Type": "application/json", "X-GEX-Request": "1", "Origin": ORIGIN}
-EDIT = {"symbols": ["US.SPY"], "max_expiries": 3}
+EDIT = _storage.DEFAULT_CONFIG | {"symbols": ["US.SPY"], "max_expiries": 3}
 
 
 @pytest.fixture
@@ -123,9 +123,14 @@ def test_other_write_methods_are_rejected(api, method, route):
 
 
 @pytest.mark.parametrize("body", [
-    b"{", b'{"symbols":["US.IWM"]}', b'{"symbols":["IWM"],"max_expiries":3}',
-    b'{"symbols":["US.IWM"],"max_expiries":true}', b'{"symbols":["US.IWM"],"max_expiries":0}',
-    b'{"symbols":["US.IWM"],"max_expiries":3,"unknown":1}', b'{"symbols":["US.IWM"],"max_expiries":3}',
+    b"{",
+    b"[]",
+    b'{"symbols":["US.IWM"]}',
+    json.dumps(EDIT | {"symbols": ["IWM"]}).encode(),
+    json.dumps(EDIT | {"max_expiries": True}).encode(),
+    json.dumps(EDIT | {"max_expiries": 0}).encode(),
+    json.dumps(EDIT | {"unknown": 1}).encode(),
+    json.dumps(EDIT | {"symbols": ["US.IWM"], "q": {}}).encode(),
 ])
 def test_invalid_configuration_leaves_existing_file(api, body):
     before = api.config_path.read_bytes()
@@ -133,6 +138,20 @@ def test_invalid_configuration_leaves_existing_file(api, body):
     assert status == 400
     assert response["error"]
     assert api.config_path.read_bytes() == before
+
+
+def test_partial_put_returns_400_with_missing_keys_and_keeps_file(api):
+    existing = _storage.DEFAULT_CONFIG | {"history_retention_days": 365, "refresh_seconds": 90}
+    api.config_path.write_text(json.dumps(existing) + "\n", encoding="utf-8")
+    before = api.config_path.read_bytes()
+
+    partial = {"symbols": ["US.SPY"], "max_expiries": 3}
+    status, _, response = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(partial).encode())
+    assert status == 400
+    for key in _storage.CONFIG_SCHEMA.keys() - partial.keys():
+        assert key in response["error"]
+    assert api.config_path.read_bytes() == before
+    assert json.loads(api.config_path.read_text(encoding="utf-8"))["history_retention_days"] == 365
 
 
 @pytest.mark.parametrize("original", [None, b"{", b"[]"])
@@ -203,15 +222,16 @@ def test_legacy_invalid_config_can_be_read_and_repaired(api):
     assert body["config"]["history_min_free_gb"] == 0
     assert {"max_expiries", "history_min_free_gb", "q"} == set(body["errors"])
 
-    # Invalid PUT still returns 400 and preserves the existing file.
+    # Invalid full PUT still returns 400 and preserves the existing file.
     before = api.config_path.read_bytes()
-    status, _, err = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(legacy).encode())
+    invalid_full = _storage.DEFAULT_CONFIG | legacy
+    status, _, err = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(invalid_full).encode())
     assert status == 400
     assert err["error"]
     assert api.config_path.read_bytes() == before
 
-    # Valid PUT repairs the legacy config without failing on old invalid values.
-    repaired = {
+    # Valid full PUT repairs the legacy config without failing on old invalid values.
+    repaired = _storage.DEFAULT_CONFIG | {
         "symbols": ["US.IWM"],
         "max_expiries": 10,
         "q": {"US.IWM": 0.013},
@@ -219,20 +239,36 @@ def test_legacy_invalid_config_can_be_read_and_repaired(api):
     }
     status, _, saved = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(repaired).encode())
     assert status == 200
-    assert saved == _storage.DEFAULT_CONFIG | repaired
+    assert saved == repaired
     status, _, after = request(api, "GET", "/api/config")
     assert status == 200
     assert after["errors"] == {}
 
-    # Unknown legacy key + invalid value can also be inspected via GET and replaced via PUT.
-    api.config_path.write_text('{"symbols":["US.SPY"],"max_expiries":0,"legacy_key":1}\n', encoding="utf-8")
+    # Unknown legacy key reports only its name (never echoes its value), and valid full PUT removes it.
+    api.config_path.write_text(
+        '{"symbols":["US.SPY"],"max_expiries":0,"extra_note":"sensitive-note"}\n', encoding="utf-8"
+    )
     status, _, body = request(api, "GET", "/api/config")
     assert status == 200
-    assert {"max_expiries", "legacy_key"} == set(body["errors"])
+    assert {"max_expiries", "extra_note"} == set(body["errors"])
+    assert "extra_note" not in body["config"]
+    assert "sensitive-note" not in json.dumps(body)
     status, _, saved = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(EDIT).encode())
     assert status == 200
-    assert "legacy_key" not in saved
-    assert saved == _storage.DEFAULT_CONFIG | EDIT
+    assert "extra_note" not in saved
+    assert saved == EDIT
+
+    # JSON number overflow (e.g. 1e400) reports field errors on GET without crashing or echoing infinity.
+    api.config_path.write_text('{"symbols":["US.SPY"],"r":1e400,"history_min_free_gb":1e400}\n', encoding="utf-8")
+    status, _, body = request(api, "GET", "/api/config")
+    assert status == 200
+    assert {"r", "history_min_free_gb"} == set(body["errors"])
+    assert body["config"]["r"] is None
+    assert body["config"]["history_min_free_gb"] is None
+    overflow_put = json.dumps(EDIT).replace('"r": null', '"r": 1e400').encode()
+    status, _, err = request(api, "PUT", "/api/config", headers=HEADERS, body=overflow_put)
+    assert status == 400
+    assert "r" in err["error"]
 
 
 def test_put_new_config_keys_success_and_failure(api):

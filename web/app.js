@@ -79,6 +79,8 @@ const copy = {
   staleBasis: { effective: "实际间隔", configured: "配置间隔" },
   staleFetchFailed: "⚠ 数据未更新：获取当前标的结果失败，当前仍显示旧快照。",
   staleMissingTime: "⚠ 数据未更新：当前快照缺少有效时间戳。",
+  staleHealth: (elapsed, limit, interval, basis) =>
+    `⚠ 后台未更新：取数程序已超过 ${integer.format(Math.floor(elapsed))} 秒未更新状态（阈值 ${integer.format(limit)} 秒 = 3 × ${basis} ${integer.format(interval)} 秒），当前时段与快照可能已过期。`,
   staleWarning: (elapsed, limit, interval, basis) =>
     `⚠ 数据未更新：当前标的快照已超过 ${integer.format(Math.floor(elapsed))} 秒未更新（阈值 ${integer.format(limit)} 秒 = 3 × ${basis} ${integer.format(interval)} 秒）。`,
   loading: "正在读取快照…", loadError: "无法读取快照。请检查示例 JSON 和本地 HTTP 服务。",
@@ -126,6 +128,7 @@ const REQUEST_TIMEOUT_MS = 8000;
 let snapshot;
 let coverageThreshold;
 let loadSequence = 0;
+let indexSequence = 0;
 let symbolIndex = [];
 let activeEntry = null;
 let healthState = {};
@@ -307,24 +310,31 @@ function evaluateStale({
     };
   }
   const interval = info.activeSeconds;
-  if (!snap || snap.data_source === "synthetic" || !(interval > 0)) {
-    return { stale: false, reason: null, elapsedSeconds: null, thresholdSeconds: null, intervalSeconds: interval, basis: info.basis };
-  }
-  const sym = health?.symbols?.[snap.symbol];
-  if (sym?.fetching === false) {
-    return { stale: false, reason: null, elapsedSeconds: null, thresholdSeconds: 3 * interval, intervalSeconds: interval, basis: info.basis };
+  if (!(interval > 0)) {
+    return { stale: false, reason: null, elapsedSeconds: null, thresholdSeconds: null, intervalSeconds: null, basis: info.basis };
   }
   const thresholdSeconds = 3 * interval;
-  // Always judge staleness from the rendered snapshot's own timestamp, never health's timestamps.
-  const snapMs = parseUtcMs(snap.fetch_finished_utc);
-  if (snapMs === null) {
-    return { stale: true, reason: "missing_time", elapsedSeconds: null, thresholdSeconds, intervalSeconds: interval, basis: info.basis };
+  const sym = snap ? health?.symbols?.[snap.symbol] : null;
+  if (snap && snap.data_source !== "synthetic" && sym?.fetching !== false) {
+    // Always judge chart freshness from the rendered snapshot's own timestamp, never health's timestamps.
+    const snapMs = parseUtcMs(snap.fetch_finished_utc);
+    if (snapMs === null) {
+      return { stale: true, reason: "missing_time", elapsedSeconds: null, thresholdSeconds, intervalSeconds: interval, basis: info.basis };
+    }
+    const ageSeconds = (nowMs - snapMs) / 1000;
+    if (ageSeconds > thresholdSeconds) {
+      return { stale: true, reason: "expired", elapsedSeconds: ageSeconds, thresholdSeconds, intervalSeconds: interval, basis: info.basis };
+    }
   }
-  const ageSeconds = (nowMs - snapMs) / 1000;
-  if (ageSeconds > thresholdSeconds) {
-    return { stale: true, reason: "expired", elapsedSeconds: ageSeconds, thresholdSeconds, intervalSeconds: interval, basis: info.basis };
+  // Independently check publisher heartbeat so a stopped publisher during closed/fetching=false still alerts.
+  const lastRunMs = parseUtcMs(health?.last_run_utc);
+  if (lastRunMs !== null) {
+    const runAge = (nowMs - lastRunMs) / 1000;
+    if (runAge > thresholdSeconds) {
+      return { stale: true, reason: "health_stale", elapsedSeconds: runAge, thresholdSeconds, intervalSeconds: interval, basis: info.basis };
+    }
   }
-  return { stale: false, reason: null, elapsedSeconds: ageSeconds, thresholdSeconds, intervalSeconds: interval, basis: info.basis };
+  return { stale: false, reason: null, elapsedSeconds: null, thresholdSeconds, intervalSeconds: interval, basis: info.basis };
 }
 
 function currentNowMs() {
@@ -577,13 +587,18 @@ async function fetchJson(path, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
 
 async function fetchResponseJson(path, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  let timedOut = false;
+  const timer = controller ? setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs) : null;
   try {
     const response = await fetch(path, controller ? { ...options, signal: controller.signal } : options);
     let body = null;
     try {
       body = await response.json();
-    } catch {
+    } catch (error) {
+      if (timedOut || error?.name === "AbortError" || response.ok) throw error;
       body = null;
     }
     return { ok: response.ok, status: response.status, body };
@@ -636,6 +651,13 @@ function renderFreshness() {
     warning.textContent = copy.staleFetchFailed;
   } else if (status.reason === "missing_time") {
     warning.textContent = copy.staleMissingTime;
+  } else if (status.reason === "health_stale") {
+    warning.textContent = copy.staleHealth(
+      status.elapsedSeconds,
+      status.thresholdSeconds,
+      status.intervalSeconds,
+      copy.staleBasis[status.basis] ?? copy.refreshInterval
+    );
   } else {
     warning.textContent = copy.staleWarning(
       status.elapsedSeconds,
@@ -683,6 +705,8 @@ function renderHealth(health, symbols = Object.keys(health.symbols ?? {})) {
 }
 
 function clearDisplayedSymbols() {
+  // Invalidate any in-flight symbol fetches so removed symbols cannot redraw after clearing.
+  ++loadSequence;
   symbolIndex = [];
   activeEntry = null;
   snapshot = null;
@@ -765,10 +789,12 @@ function scheduleRefresh() {
 async function refreshDataRound() {
   if (document.hidden || document.visibilityState === "hidden") return;
   if (!backendAvailable && snapshot?.data_source === "synthetic") return;
+  const idxSeq = ++indexSequence;
   let target = activeEntry;
   let forceFullRender = false;
   try {
     const index = await fetchJson("data/index.json", { cache: "no-store" });
+    if (idxSeq !== indexSequence) return;
     if (!Array.isArray(index)) throw new Error("Expected array in data/index.json");
     if (index.length === 0) {
       clearDisplayedSymbols();
@@ -783,10 +809,11 @@ async function refreshDataRound() {
     forceFullRender = byId("dashboard").hidden || !activeEntry || activeEntry.symbol !== match.symbol;
     target = match;
   } catch (error) {
+    if (idxSeq !== indexSequence) return;
     // Keep currently rendered dashboard and symbol selection on transient index read errors.
     console.warn(error);
   }
-  if (document.hidden || document.visibilityState === "hidden") return;
+  if (idxSeq !== indexSequence || document.hidden || document.visibilityState === "hidden") return;
   if (target) {
     await showSymbol(target, { background: !forceFullRender });
   }
@@ -958,7 +985,10 @@ async function loadBackendConfig() {
       ? rawSymbols.join(", ")
       : (rawSymbols == null ? (defaultSymbols ?? []).join(", ") : String(rawSymbols));
     for (const field of numericFields) {
-      const value = config[field.key] ?? limits[field.key]?.default;
+      const hasRaw = config[field.key] != null;
+      const value = hasRaw
+        ? config[field.key]
+        : (Object.hasOwn(configErrors, field.key) ? "" : limits[field.key]?.default);
       byId(field.id).value = value ?? "";
     }
     for (const field of toggleFields) {
@@ -1068,6 +1098,9 @@ async function loadBackendConfig() {
         body: JSON.stringify(next)
       });
       if (result.ok) {
+        if (!result.body || typeof result.body !== "object" || Array.isArray(result.body)) {
+          throw new Error("Unexpected configuration save response");
+        }
         backendAvailable = true;
         reconnectBtn.hidden = true;
         currentConfig = result.body;
@@ -1220,8 +1253,10 @@ async function start() {
   byId("symbol").addEventListener("change", event => {
     void showSymbol(symbolIndex.find(entry => entry.symbol === event.target.value));
   });
+  const initialIdxSeq = ++indexSequence;
   try {
     const index = await fetchJson("data/index.json", { cache: "no-store" });
+    if (initialIdxSeq !== indexSequence) return;
     if (!Array.isArray(index)) throw new Error("Expected array in data/index.json");
     if (!index.length) {
       clearDisplayedSymbols();
@@ -1232,6 +1267,7 @@ async function start() {
       await showSymbol(index[0]);
     }
   } catch (error) {
+    if (initialIdxSeq !== indexSequence) return;
     byId("status").textContent = copy.loadError;
     console.error(error);
   } finally {
@@ -1247,6 +1283,7 @@ if (typeof module !== "undefined" && module.exports) {
     formatSpotSource,
     extractSessionTableVersion,
     evaluateStale,
+    fetchResponseJson,
     getRefreshInfo,
     getRefreshSeconds,
     getRoundSeconds,

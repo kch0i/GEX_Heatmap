@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import re
 from threading import Lock
@@ -33,6 +34,16 @@ def parse_allowed_origin(value: str) -> str:
 
 def reject_constant(_value: str) -> None:
     raise ValueError("Non-finite constants are not valid JSON")
+
+
+def _sanitize_json_value(value: object) -> object:
+    if type(value) is float and not math.isfinite(value):
+        return None
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _sanitize_json_value(item) for key, item in value.items()}
+    return value
 
 
 class ApiServer(ThreadingHTTPServer):
@@ -79,7 +90,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             if self.path == "/api/config":
                 raw = read_config_raw(self.server.config_path)
                 errors = config_errors(raw)
-                config = DEFAULT_CONFIG | raw if errors else validate_config(raw)
+                if errors:
+                    # Only return known schema keys with JSON-serializable values; unknown keys appear only in errors.
+                    known = {key: _sanitize_json_value(raw[key]) for key in CONFIG_SCHEMA if key in raw}
+                    config = DEFAULT_CONFIG | known
+                else:
+                    config = validate_config(raw)
                 data = {"config": config, "limits": CONFIG_SCHEMA, "errors": errors}
             elif self.path == "/api/health":
                 try:
@@ -133,8 +149,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             self.respond(400, {"error": "Expected a complete UTF-8 JSON body"})
             return
-        if not isinstance(requested, dict) or not {"symbols", "max_expiries"}.issubset(requested):
-            self.respond(400, {"error": "Configuration must include symbols and max_expiries"})
+        if not isinstance(requested, dict):
+            self.respond(400, {"error": "Configuration must be a JSON object"})
+            return
+        missing = sorted(CONFIG_SCHEMA.keys() - requested.keys())
+        if missing:
+            self.respond(400, {"error": f"Configuration missing required keys: {', '.join(missing)}"})
             return
 
         with self.server.config_lock:

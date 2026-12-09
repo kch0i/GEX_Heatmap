@@ -19,7 +19,7 @@ def read_json(path):
 @pytest.fixture
 def job(tmp_path, monkeypatch):
     config = tmp_path / "config.json"
-    config.write_text('{"history_min_free_gb": 0}', encoding="utf-8")
+    config.write_text('{}', encoding="utf-8")
     out = tmp_path / "out"
     history = tmp_path / "history"
     argv = ["--config", str(config), "--out", str(out)]
@@ -63,6 +63,8 @@ def test_partial_failure_preserves_result_and_counts_failures(job, monkeypatch, 
             health = read_json(out / "health.json")
             assert health["opend_reachable"] is True
             assert health["symbols"]["US.SPY"] == {
+                "session": "regular", "fetching": True, "spot_source": "last_price",
+                "session_table_version": publish.SESSION_TABLE_VERSION,
                 "last_success_utc": old_health["symbols"]["US.SPY"]["last_success_utc"],
                 "consecutive_failures": expected,
                 "last_error": "RuntimeError: US.SPY: Could not fetch snapshot",
@@ -79,7 +81,7 @@ def test_partial_failure_preserves_result_and_counts_failures(job, monkeypatch, 
 
 def test_closed_round_only_updates_health_and_force_publishes(job, monkeypatch):
     _, out, history, argv, _, connect = job
-    monkeypatch.setattr(publish, "_utc_now", lambda: datetime.fromisoformat("2026-12-07T21:05:00Z"))
+    monkeypatch.setattr(publish, "_utc_now", lambda: datetime.fromisoformat("2026-12-07T21:20:00Z"))
     argv += ["--history", str(history)]
     assert publish.main(argv) == 0
     assert set(path.name for path in out.iterdir()) == {"health.json"}

@@ -2,14 +2,12 @@
 set -euo pipefail
 
 # Append one CSV row of host and GEX service metrics.
-# Override paths or systemctl binary via environment variables when testing locally.
+# Override paths via environment variables when testing locally.
 DATA_DIR="${GEX_DATA_DIR:-/var/lib/gex_heatmap}"
 METRICS_FILE="${GEX_METRICS_FILE:-${DATA_DIR}/metrics.csv}"
 MAX_BYTES="${GEX_METRICS_MAX_BYTES:-20971520}"
-PUBLISH_UNIT="${GEX_PUBLISH_UNIT:-gex-publish.service}"
-SYSTEMCTL_BIN="${GEX_SYSTEMCTL_BIN:-systemctl}"
 
-HEADER="utc_time,mem_total_kb,mem_available_kb,swap_used_kb,root_avail_gib,opend_rss_kb,caddy_rss_kb,server_rss_kb,cloudflared_rss_kb,publish_duration_ms,publish_result,publish_exit_code,data_dir_mib"
+HEADER="utc_time,mem_total_kb,mem_available_kb,swap_used_kb,root_avail_gib,opend_rss_kb,caddy_rss_kb,server_rss_kb,cloudflared_rss_kb,last_round_seconds,data_dir_mib"
 
 mkdir -p "$(dirname "$METRICS_FILE")"
 
@@ -133,82 +131,23 @@ server_rss_kb="NA"
 cloudflared_rss_kb="NA"
 [ "$cloudflared_found" -eq 1 ] && cloudflared_rss_kb="$cloudflared_rss_total"
 
-# Last completed gex-publish.service duration, result, and exit code / signal.
-# Validate the whole tuple so an in-progress run is never recorded as success/0.
-publish_duration_ms="NA"
-publish_result="NA"
-publish_exit_code="NA"
-if command -v "$SYSTEMCTL_BIN" >/dev/null 2>&1; then
-  sys_out=$("$SYSTEMCTL_BIN" show "$PUBLISH_UNIT" \
-    -p LoadState \
-    -p ActiveState \
-    -p SubState \
-    -p ExecMainStartTimestampMonotonic \
-    -p ExecMainExitTimestampMonotonic \
-    -p ExecMainCode \
-    -p ExecMainStatus \
-    -p Result 2>/dev/null || true)
-  if [ -n "$sys_out" ]; then
-    load_state=""
-    active_state=""
-    sub_state=""
-    start_us="0"
-    exit_us="0"
-    exec_code=""
-    raw_result=""
-    raw_status=""
-    while IFS='=' read -r k v; do
-      case "$k" in
-        LoadState) load_state="$v" ;;
-        ActiveState) active_state="$v" ;;
-        SubState) sub_state="$v" ;;
-        ExecMainStartTimestampMonotonic) start_us="$v" ;;
-        ExecMainExitTimestampMonotonic) exit_us="$v" ;;
-        ExecMainCode) exec_code="$v" ;;
-        ExecMainStatus) raw_status="$v" ;;
-        Result) raw_result="$v" ;;
-      esac
-    done <<< "$sys_out"
+# Read the last completed round from the atomically published health file.
+last_round_seconds=$(python3 - "${DATA_DIR}/data/health.json" <<'PY'
+import json
+import math
+import sys
 
-    if [ "$load_state" = "loaded" ] && [[ "$start_us" =~ ^[0-9]+$ ]] && [ "$start_us" -gt 0 ]; then
-      is_running=0
-      case "$active_state" in
-        activating|deactivating|reloading) is_running=1 ;;
-      esac
-      case "$sub_state" in
-        start|start-pre|start-post|running|stop|stop-sigterm|stop-sigkill) is_running=1 ;;
-      esac
-      if ! [[ "$exit_us" =~ ^[0-9]+$ ]] || [ "$exit_us" -eq 0 ] || [ "$exit_us" -lt "$start_us" ]; then
-        is_running=1
-      fi
-
-      if [ "$is_running" -eq 1 ]; then
-        publish_duration_ms="NA"
-        publish_result="running"
-        publish_exit_code="NA"
-      else
-        publish_duration_ms=$(( (exit_us - start_us) / 1000 ))
-        [ -n "$raw_result" ] && publish_result="$raw_result"
-        case "$exec_code" in
-          1)
-            # CLD_EXITED: normal process exit code.
-            [ -n "$raw_status" ] && publish_exit_code="$raw_status"
-            ;;
-          2|3)
-            # CLD_KILLED / CLD_DUMPED: terminated by signal.
-            [ -n "$raw_status" ] && publish_exit_code="sig:${raw_status}"
-            ;;
-          "")
-            publish_exit_code="NA"
-            ;;
-          *)
-            [ -n "$raw_status" ] && publish_exit_code="code${exec_code}:${raw_status}"
-            ;;
-        esac
-      fi
-    fi
-  fi
-fi
+try:
+    with open(sys.argv[1], encoding="utf-8") as file:
+        seconds = json.load(file)["last_round_seconds"]
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("Invalid round duration")
+except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+    print("NA")
+else:
+    print(seconds)
+PY
+)
 
 # Total disk usage of DATA_DIR in MiB (2 decimal places).
 if [ -d "$DATA_DIR" ]; then
@@ -222,7 +161,7 @@ else
   data_dir_mib="NA"
 fi
 
-printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
   "$utc_time" \
   "$mem_total_kb" \
   "$mem_available_kb" \
@@ -232,7 +171,5 @@ printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
   "$caddy_rss_kb" \
   "$server_rss_kb" \
   "$cloudflared_rss_kb" \
-  "$publish_duration_ms" \
-  "$publish_result" \
-  "$publish_exit_code" \
+  "$last_round_seconds" \
   "$data_dir_mib" >> "$METRICS_FILE"

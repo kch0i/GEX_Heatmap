@@ -43,7 +43,7 @@ def test_loopback_config_and_health(api):
     status, headers, body = request(api, "GET", "/api/config")
     assert status == 200
     assert headers["Cache-Control"] == "no-store"
-    assert body["config"] == {
+    assert body["config"] == _storage.DEFAULT_CONFIG | {
         "symbols": ["US.SPY", "US.QQQ"], "max_expiries": 10, "history_every_minutes": 15,
         "history_retention_days": 7, "history_min_free_gb": 2,
     }
@@ -168,7 +168,7 @@ def test_config_limit_and_atomic_save_preserves_history(api, monkeypatch):
     status, _, saved = request(api, "PUT", "/api/config", headers=headers, body=padded)
     assert status == 200
     assert not api.config_lock.locked()
-    assert saved == json.loads(path.read_bytes()) == EDIT | {
+    assert saved == json.loads(path.read_bytes()) == _storage.DEFAULT_CONFIG | EDIT | {
         "history_every_minutes": 15, "history_retention_days": 7, "history_min_free_gb": 2,
     }
     assert S_IMODE(path.stat().st_mode) == 0o644

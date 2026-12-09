@@ -272,6 +272,8 @@ sudo journalctl -u cloudflared.service -n 50 --no-pager
 sudo journalctl -u opend.service -n 50 --no-pager
 ```
 
+OpenD 自己的日志写在 `/var/lib/opend/.com.futunn.FutuOpenD/Log`，盘中每小时约 30 MiB，OpenD 不会自己删。安装脚本放了 `/etc/tmpfiles.d/opend-logs.conf`，由系统每天的 `systemd-tmpfiles-clean.timer` 删除 7 天没有改动的日志文件。
+
 ### 查看健康状态与主机指标
 
 `/var/lib/gex_heatmap` 权限为 `0750`（属主 `gex:gex`），读取其中的文件需加 `sudo`：
@@ -338,6 +340,7 @@ sudo rm -f /etc/systemd/system/opend.service \
   /etc/systemd/system/gex-metrics.timer \
   /etc/systemd/system/cloudflared.service \
   /etc/systemd/journald.conf.d/gex-heatmap.conf \
+  /etc/tmpfiles.d/opend-logs.conf \
   /usr/local/bin/gex-heatmap-passwd
 sudo systemctl daemon-reload
 sudo systemctl restart systemd-journald

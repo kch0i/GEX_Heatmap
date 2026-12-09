@@ -387,6 +387,7 @@ install -d -m 0755 /etc/systemd/journald.conf.d
 install -m 0644 "${APP_DIR}/deploy/systemd/journald-gex-heatmap.conf" \
   /etc/systemd/journald.conf.d/gex-heatmap.conf
 systemctl restart systemd-journald
+install -m 0644 "${APP_DIR}/deploy/systemd/tmpfiles-opend-logs.conf" /etc/tmpfiles.d/opend-logs.conf
 
 # 10. Install Caddy from Ubuntu official repository (without auto-starting on :80).
 if ! command -v caddy >/dev/null 2>&1; then

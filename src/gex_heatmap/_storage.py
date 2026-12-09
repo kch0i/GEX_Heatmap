@@ -43,51 +43,90 @@ SYMBOL_PATTERN = re.compile(CONFIG_SCHEMA["symbols"]["pattern"])
 _DIVIDEND_KEY_PATTERN = re.compile(CONFIG_SCHEMA["q"]["key_pattern"])
 
 
+def _reject_constant(_value: str) -> None:
+    raise ValueError("Non-finite constants are not valid JSON")
+
+
+def read_config_raw(path: Path) -> dict:
+    raw = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+    if not isinstance(raw, dict):
+        raise ValueError("Expected a JSON object containing only supported configuration keys")
+    return raw
+
+
+def config_errors(config: object) -> dict[str, str]:
+    if not isinstance(config, dict):
+        raise ValueError("Expected a JSON object containing only supported configuration keys")
+
+    errors: dict[str, str] = {}
+    for key in sorted(config.keys() - CONFIG_SCHEMA.keys()):
+        errors[key] = f"Unsupported configuration key: {key}"
+
+    merged = DEFAULT_CONFIG | config
+    symbols = merged["symbols"]
+    limits = CONFIG_SCHEMA["symbols"]
+    symbols_valid = (
+        isinstance(symbols, list)
+        and limits["min_items"] <= len(symbols) <= limits["max_items"]
+        and all(isinstance(symbol, str) and SYMBOL_PATTERN.fullmatch(symbol) for symbol in symbols)
+        and (not limits["unique"] or len(symbols) == len(set(symbols)))
+    )
+    if not symbols_valid:
+        errors["symbols"] = (
+            f"symbols must contain {limits['min_items']} to {limits['max_items']} "
+            "distinct US tickers in US.XXX format"
+        )
+
+    for key, schema in CONFIG_SCHEMA.items():
+        value = merged[key]
+        kind = schema["type"]
+        if kind == "boolean" and type(value) is not bool:
+            errors[key] = f"{key} must be a boolean"
+        elif kind == "integer":
+            if type(value) is not int:
+                errors[key] = f"{key} must be an integer"
+            elif "min" in schema and value < schema["min"]:
+                errors[key] = f"{key} must be at least {schema['min']}"
+            elif "max" in schema and value > schema["max"]:
+                errors[key] = f"{key} must be at most {schema['max']}"
+        elif kind == "number":
+            if value is None and schema.get("nullable"):
+                continue
+            if not _finite_number(value):
+                requirement = "a finite number or null" if schema.get("nullable") else "a finite number"
+                errors[key] = f"{key} must be {requirement}"
+            elif "min" in schema and value < schema["min"]:
+                errors[key] = f"{key} must be at least {schema['min']}"
+            elif "max" in schema and value > schema["max"]:
+                errors[key] = f"{key} must be at most {schema['max']}"
+
+    dividends = merged["q"]
+    if not isinstance(dividends, dict) or any(
+        not isinstance(symbol, str) or not _DIVIDEND_KEY_PATTERN.fullmatch(symbol) or not _finite_number(value)
+        for symbol, value in dividends.items()
+    ):
+        errors["q"] = "q must map US tickers in US.XXX format to finite numbers"
+    elif symbols_valid:
+        missing = sorted(set(symbols) - dividends.keys() - CONFIG_SCHEMA["q"]["spec_defaults"].keys())
+        if missing:
+            errors["q"] = f"q must include a dividend yield for symbols without defaults: {', '.join(missing)}"
+    return errors
+
+
 def load_config(path: Path) -> dict:
-    return validate_config(json.loads(path.read_text(encoding="utf-8")))
+    return validate_config(read_config_raw(path))
 
 
 def validate_config(config: object) -> dict:
     if not isinstance(config, dict) or config.keys() - CONFIG_SCHEMA.keys():
         raise ValueError("Expected a JSON object containing only supported configuration keys")
 
-    config = DEFAULT_CONFIG | config
-    symbols = config["symbols"]
-    limits = CONFIG_SCHEMA["symbols"]
-    if (
-        not isinstance(symbols, list)
-        or not limits["min_items"] <= len(symbols) <= limits["max_items"]
-        or any(not isinstance(symbol, str) or not SYMBOL_PATTERN.fullmatch(symbol) for symbol in symbols)
-        or (limits["unique"] and len(symbols) != len(set(symbols)))
-    ):
-        raise ValueError(f"symbols must contain {limits['min_items']} to {limits['max_items']} "
-                         "distinct US tickers in US.XXX format")
+    errors = config_errors(config)
+    if errors:
+        raise ValueError(next(iter(errors.values())))
 
-    for key, schema in CONFIG_SCHEMA.items():
-        value = config[key]
-        kind = schema["type"]
-        if kind == "boolean" and type(value) is not bool:
-            raise ValueError(f"{key} must be a boolean")
-        if kind == "integer" and type(value) is not int:
-            raise ValueError(f"{key} must be an integer")
-        if kind == "number" and not (value is None and schema.get("nullable")) and not _finite_number(value):
-            requirement = "a finite number or null" if schema.get("nullable") else "a finite number"
-            raise ValueError(f"{key} must be {requirement}")
-        if "min" in schema and value < schema["min"]:
-            raise ValueError(f"{key} must be at least {schema['min']}")
-        if "max" in schema and value > schema["max"]:
-            raise ValueError(f"{key} must be at most {schema['max']}")
-
-    dividends = config["q"]
-    if not isinstance(dividends, dict) or any(
-        not isinstance(symbol, str) or not _DIVIDEND_KEY_PATTERN.fullmatch(symbol) or not _finite_number(value)
-        for symbol, value in dividends.items()
-    ):
-        raise ValueError("q must map US tickers in US.XXX format to finite numbers")
-    missing = sorted(set(symbols) - dividends.keys() - CONFIG_SCHEMA["q"]["spec_defaults"].keys())
-    if missing:
-        raise ValueError(f"q must include a dividend yield for symbols without defaults: {', '.join(missing)}")
-    return config | {"symbols": list(symbols), "q": dict(dividends)}
+    merged = DEFAULT_CONFIG | config
+    return merged | {"symbols": list(merged["symbols"]), "q": dict(merged["q"])}
 
 
 def _finite_number(value: object) -> bool:

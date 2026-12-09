@@ -10,7 +10,9 @@ import re
 from threading import Lock
 from urllib.parse import urlsplit
 
-from ._storage import CONFIG_SCHEMA, load_config, validate_config, write_json
+from ._storage import (
+    CONFIG_SCHEMA, DEFAULT_CONFIG, config_errors, read_config_raw, validate_config, write_json,
+)
 
 MAX_BODY = 16 * 1024
 
@@ -75,7 +77,10 @@ class ApiHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             if self.path == "/api/config":
-                data = {"config": load_config(self.server.config_path), "limits": CONFIG_SCHEMA}
+                raw = read_config_raw(self.server.config_path)
+                errors = config_errors(raw)
+                config = DEFAULT_CONFIG | raw if errors else validate_config(raw)
+                data = {"config": config, "limits": CONFIG_SCHEMA, "errors": errors}
             elif self.path == "/api/health":
                 try:
                     text = self.server.health_path.read_text(encoding="utf-8")
@@ -139,12 +144,12 @@ class ApiHandler(BaseHTTPRequestHandler):
     def save_config(self, requested: dict) -> tuple[int, dict]:
         path = self.server.config_path
         try:
-            current = load_config(path)
+            read_config_raw(path)
         except (OSError, ValueError, RecursionError) as exc:
             self.log_error("Could not read current configuration (%s)", type(exc).__name__)
             return 500, {"error": "Could not read current configuration"}
         try:
-            saved = validate_config(current | requested)
+            saved = validate_config(requested)
         except ValueError as exc:
             return 400, {"error": str(exc)}
         try:

@@ -14,7 +14,10 @@ const copy = {
   historyMinFreeGb: "历史最低剩余磁盘（GB）",
   saveSettings: "保存配置",
   settingsLoading: "正在读取配置…", backendUnavailable: "后端不可用", configLoadError: "无法读取配置",
+  configInvalidBanner: detail => `⚠ 当前配置文件存在校验错误，请修正后保存：${detail}`,
+  fieldErrorPrefix: detail => `⚠ ${detail}`,
   reconnectBackend: "重新连接后端", reconnectingBackend: "正在重新连接后端…",
+  emptyIndex: "无数据：当前尚无已发布的标的结果。",
   symbolsHelp: (min, max, def) => `范围 ${min}–${max} 个不重复美股标的（如 US.SPY），逗号或空格分隔 · 默认 ${def}`,
   rangeAndDefault: (range, def) => `${range} · 默认 ${def}`,
   rangeMinMax: (min, max) => `范围 ${min}–${max}`,
@@ -31,12 +34,14 @@ const copy = {
   invalidNumber: (label, range) => `${label}须为有效数字（${range}）。`,
   invalidQ: (symbol, range) => `${symbol} 的股息率 q 无效（${range}）。`,
   missingQ: symbol => `${symbol} 没有默认股息率，请在 q 中填写数值。`,
-  settingsTiming: (configured, effective) => {
-    if (effective && configured && effective !== configured) {
-      return `改动从下一轮取数开始生效（配置间隔 ${configured} 秒，限频后实际间隔 ${effective} 秒）。`;
+  settingsTiming: info => {
+    if (info.pending) {
+      return `改动将在下一轮取数生效（当前生效间隔 ${info.activeSeconds} 秒，已保存新配置 ${info.configuredSeconds} 秒）。`;
     }
-    const seconds = effective ?? configured;
-    return seconds ? `改动从下一轮取数开始生效（当前刷新间隔 ${seconds} 秒）。` : "改动从下一轮取数开始生效。";
+    if (info.rateLimited) {
+      return `改动从下一轮取数开始生效（配置间隔 ${info.configuredSeconds} 秒，限频后实际间隔 ${info.effectiveSeconds} 秒）。`;
+    }
+    return info.activeSeconds ? `改动从下一轮取数开始生效（当前刷新间隔 ${info.activeSeconds} 秒）。` : "改动从下一轮取数开始生效。";
   },
   savingSettings: "正在保存…", savedSettings: "配置已保存。",
   saveError: (status, detail) => {
@@ -46,6 +51,8 @@ const copy = {
   serverTime: "后端时间（UTC）", lastRun: "取数程序上次运行（UTC）", lastPublish: "上次成功发布（UTC）",
   lastFetch: "最后取数", roundDuration: "本轮耗时",
   refreshInterval: "刷新间隔", configuredInterval: "配置刷新间隔", effectiveInterval: "实际刷新间隔",
+  intervalPending: (active, next) => `${active} 秒（已改配置为 ${next} 秒，下轮生效）`,
+  intervalPendingTile: (next, previous) => `${next} 秒（待生效，上轮 ${previous} 秒）`,
   intervalEffectiveAdjusted: (configured, effective) => `${configured} 秒（实际 ${effective} 秒，限频调整）`,
   intervalWithEffective: (configured, effective) => `${configured} 秒（实际 ${effective} 秒）`,
   seconds: value => `${number.format(value)} 秒`,
@@ -70,8 +77,10 @@ const copy = {
   },
   sessionTableVersion: version => `时段表版本：${version}`,
   staleBasis: { effective: "实际间隔", configured: "配置间隔" },
+  staleFetchFailed: "⚠ 数据未更新：获取当前标的结果失败，当前仍显示旧快照。",
+  staleMissingTime: "⚠ 数据未更新：当前快照缺少有效时间戳。",
   staleWarning: (elapsed, limit, interval, basis) =>
-    `⚠ 数据未更新：已超过 ${integer.format(Math.floor(elapsed))} 秒未收到新数据（阈值 ${integer.format(limit)} 秒 = 3 × ${basis} ${integer.format(interval)} 秒）。`,
+    `⚠ 数据未更新：当前标的快照已超过 ${integer.format(Math.floor(elapsed))} 秒未更新（阈值 ${integer.format(limit)} 秒 = 3 × ${basis} ${integer.format(interval)} 秒）。`,
   loading: "正在读取快照…", loadError: "无法读取快照。请检查示例 JSON 和本地 HTTP 服务。",
   noData: "无数据", synthetic: "合成数据", futu_opend: "富途 / moomoo OpenD",
   delay: { unknown: "延迟未知", realtime: "实时", delayed: "延迟行情" },
@@ -125,6 +134,8 @@ let healthClockOffsetMs = 0;
 let currentConfig = null;
 let configLimits = null;
 let backendAvailable = false;
+let snapshotFetchFailed = false;
+let configErrors = {};
 let refreshTimer = null;
 let staleCheckTimer = null;
 let dataRefreshInFlight = false;
@@ -204,40 +215,62 @@ function extractSessionTableVersion(health, symbol) {
   return copy.noData;
 }
 
-function getConfiguredRefreshSeconds(config = currentConfig, health = healthState, limits = configLimits) {
-  const value = config?.refresh_seconds ?? health?.refresh_seconds ?? limits?.refresh_seconds?.default;
+function positiveNumber(value) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
 
-function getEffectiveRefreshSeconds(health = healthState) {
-  const value = health?.effective_refresh_seconds;
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
-}
-
-function getStaleBasis(config = currentConfig, health = healthState, limits = configLimits) {
-  const configured = getConfiguredRefreshSeconds(config, health, limits);
-  const effective = getEffectiveRefreshSeconds(health);
-  if (effective !== null) {
+function getRefreshInfo(config = currentConfig, health = healthState, limits = configLimits) {
+  const configured = positiveNumber(config?.refresh_seconds) ?? positiveNumber(limits?.refresh_seconds?.default);
+  const healthConfigured = positiveNumber(health?.refresh_seconds);
+  const healthEffective = positiveNumber(health?.effective_refresh_seconds);
+  if (configured !== null && healthConfigured !== null && configured !== healthConfigured) {
+    const active = healthEffective ?? healthConfigured;
     return {
-      intervalSeconds: configured !== null ? Math.max(effective, configured) : effective,
+      configuredSeconds: configured,
+      healthConfiguredSeconds: healthConfigured,
+      effectiveSeconds: healthEffective,
+      activeSeconds: active,
+      basis: healthEffective !== null ? "effective" : "configured",
+      pending: true,
+      rateLimited: false
+    };
+  }
+  const baseConfigured = configured ?? healthConfigured;
+  if (healthEffective !== null) {
+    return {
+      configuredSeconds: baseConfigured,
+      healthConfiguredSeconds: healthConfigured,
+      effectiveSeconds: healthEffective,
+      activeSeconds: healthEffective,
       basis: "effective",
-      configuredSeconds: configured,
-      effectiveSeconds: effective
+      pending: false,
+      rateLimited: baseConfigured !== null && healthEffective > baseConfigured
     };
   }
-  if (configured !== null) {
+  if (baseConfigured !== null) {
     return {
-      intervalSeconds: configured,
+      configuredSeconds: baseConfigured,
+      healthConfiguredSeconds: healthConfigured,
+      effectiveSeconds: null,
+      activeSeconds: baseConfigured,
       basis: "configured",
-      configuredSeconds: configured,
-      effectiveSeconds: null
+      pending: false,
+      rateLimited: false
     };
   }
-  return { intervalSeconds: null, basis: null, configuredSeconds: null, effectiveSeconds: null };
+  return {
+    configuredSeconds: null,
+    healthConfiguredSeconds: null,
+    effectiveSeconds: null,
+    activeSeconds: null,
+    basis: null,
+    pending: false,
+    rateLimited: false
+  };
 }
 
 function getRefreshSeconds(config = currentConfig, health = healthState, limits = configLimits) {
-  return getStaleBasis(config, health, limits).intervalSeconds;
+  return getRefreshInfo(config, health, limits).activeSeconds;
 }
 
 function getRoundSeconds(health = healthState) {
@@ -245,37 +278,53 @@ function getRoundSeconds(health = healthState) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-function evaluateStale({ nowMs, refreshSeconds, effectiveRefreshSeconds, health, snapshot: snap }) {
-  const basisInfo = effectiveRefreshSeconds != null && Number.isFinite(effectiveRefreshSeconds) && effectiveRefreshSeconds > 0
-    ? {
-      intervalSeconds: refreshSeconds > 0 ? Math.max(effectiveRefreshSeconds, refreshSeconds) : effectiveRefreshSeconds,
-      basis: "effective"
-    }
-    : (typeof refreshSeconds === "number" && Number.isFinite(refreshSeconds) && refreshSeconds > 0
-      ? { intervalSeconds: refreshSeconds, basis: "configured" }
-      : { intervalSeconds: null, basis: null });
-  const interval = basisInfo.intervalSeconds;
-  if (!(interval > 0)) {
-    return { stale: false, elapsedSeconds: null, thresholdSeconds: null, intervalSeconds: null, basis: null };
+function evaluateStale({
+  nowMs,
+  refreshSeconds,
+  healthRefreshSeconds,
+  effectiveRefreshSeconds,
+  health,
+  snapshot: snap,
+  fetchFailed = false
+}) {
+  const info = getRefreshInfo(
+    refreshSeconds != null ? { refresh_seconds: refreshSeconds } : null,
+    {
+      ...(health ?? {}),
+      ...(healthRefreshSeconds !== undefined ? { refresh_seconds: healthRefreshSeconds } : {}),
+      ...(effectiveRefreshSeconds !== undefined ? { effective_refresh_seconds: effectiveRefreshSeconds } : {})
+    },
+    null
+  );
+  if (fetchFailed && snap) {
+    return {
+      stale: true,
+      reason: "fetch_failed",
+      elapsedSeconds: null,
+      thresholdSeconds: info.activeSeconds ? 3 * info.activeSeconds : null,
+      intervalSeconds: info.activeSeconds,
+      basis: info.basis
+    };
+  }
+  const interval = info.activeSeconds;
+  if (!snap || snap.data_source === "synthetic" || !(interval > 0)) {
+    return { stale: false, reason: null, elapsedSeconds: null, thresholdSeconds: null, intervalSeconds: interval, basis: info.basis };
+  }
+  const sym = health?.symbols?.[snap.symbol];
+  if (sym?.fetching === false) {
+    return { stale: false, reason: null, elapsedSeconds: null, thresholdSeconds: 3 * interval, intervalSeconds: interval, basis: info.basis };
   }
   const thresholdSeconds = 3 * interval;
-  const lastRunMs = parseUtcMs(health?.last_run_utc);
-  const sym = snap ? health?.symbols?.[snap.symbol] : null;
-  const dataMs = parseUtcMs(sym?.last_success_utc ?? snap?.fetch_finished_utc);
-  if (lastRunMs !== null) {
-    const runAge = (nowMs - lastRunMs) / 1000;
-    if (runAge > thresholdSeconds) {
-      return { stale: true, elapsedSeconds: runAge, thresholdSeconds, intervalSeconds: interval, basis: basisInfo.basis };
-    }
+  // Always judge staleness from the rendered snapshot's own timestamp, never health's timestamps.
+  const snapMs = parseUtcMs(snap.fetch_finished_utc);
+  if (snapMs === null) {
+    return { stale: true, reason: "missing_time", elapsedSeconds: null, thresholdSeconds, intervalSeconds: interval, basis: info.basis };
   }
-  const activelyFetching = sym?.fetching === true || (sym?.fetching == null && health?.market_open === true);
-  if (snap && snap.data_source !== "synthetic" && dataMs !== null && (activelyFetching || lastRunMs === null)) {
-    const dataAge = (nowMs - dataMs) / 1000;
-    if (dataAge > thresholdSeconds) {
-      return { stale: true, elapsedSeconds: dataAge, thresholdSeconds, intervalSeconds: interval, basis: basisInfo.basis };
-    }
+  const ageSeconds = (nowMs - snapMs) / 1000;
+  if (ageSeconds > thresholdSeconds) {
+    return { stale: true, reason: "expired", elapsedSeconds: ageSeconds, thresholdSeconds, intervalSeconds: interval, basis: info.basis };
   }
-  return { stale: false, elapsedSeconds: null, thresholdSeconds, intervalSeconds: interval, basis: basisInfo.basis };
+  return { stale: false, reason: null, elapsedSeconds: ageSeconds, thresholdSeconds, intervalSeconds: interval, basis: info.basis };
 }
 
 function currentNowMs() {
@@ -514,67 +563,87 @@ function setOptions(id, entries) {
   byId(id).replaceChildren(...entries.map(([value, label]) => new Option(label, value)));
 }
 
-async function fetchWithTimeout(path, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+async function fetchJson(path, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
-    return await fetch(path, controller ? { ...options, signal: controller.signal } : options);
+    const response = await fetch(path, controller ? { ...options, signal: controller.signal } : options);
+    if (!response.ok) throw new Error(`HTTP ${response.status} ${path}`);
+    return await response.json();
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
 }
 
-async function fetchJson(path, options, timeoutMs = REQUEST_TIMEOUT_MS) {
-  const response = await fetchWithTimeout(path, options, timeoutMs);
-  if (!response.ok) throw new Error(`HTTP ${response.status} ${path}`);
-  return response.json();
+async function fetchResponseJson(path, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const response = await fetch(path, controller ? { ...options, signal: controller.signal } : options);
+    let body = null;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+    return { ok: response.ok, status: response.status, body };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
 }
 
-function formatIntervalSummary(configured, effective) {
-  if (effective != null && configured != null) {
-    return effective !== configured
-      ? copy.intervalEffectiveAdjusted(number.format(configured), number.format(effective))
-      : copy.intervalWithEffective(number.format(configured), number.format(effective));
+function formatIntervalSummary(info) {
+  if (info.pending) {
+    return copy.intervalPending(number.format(info.activeSeconds), number.format(info.configuredSeconds));
   }
-  if (effective != null) return copy.seconds(effective);
-  if (configured != null) return copy.seconds(configured);
+  if (info.rateLimited) {
+    return copy.intervalEffectiveAdjusted(number.format(info.configuredSeconds), number.format(info.effectiveSeconds));
+  }
+  if (info.effectiveSeconds !== null && info.configuredSeconds !== null) {
+    return copy.intervalWithEffective(number.format(info.configuredSeconds), number.format(info.effectiveSeconds));
+  }
+  if (info.activeSeconds !== null) return copy.seconds(info.activeSeconds);
   return copy.noData;
 }
 
 function renderFreshness() {
-  const lastPublish = healthState?.last_publish_utc ?? null;
-  const symSuccess = snapshot ? healthState?.symbols?.[snapshot.symbol]?.last_success_utc ?? null : null;
+  const snapTime = snapshot?.fetch_finished_utc ?? null;
   const roundSec = getRoundSeconds();
-  const basisInfo = getStaleBasis();
+  const info = getRefreshInfo();
   const freshness = byId("freshness-meta");
-  const lastPublishEt = lastPublish ? `${copy.et} ${formatTime(eastern, lastPublish)}` : copy.noData;
+  const snapTimeEt = snapTime ? `${copy.et} ${formatTime(eastern, snapTime)}` : copy.noData;
   const roundText = roundSec != null ? copy.seconds(roundSec) : copy.noData;
-  const intervalText = formatIntervalSummary(basisInfo.configuredSeconds, basisInfo.effectiveSeconds);
-  freshness.textContent = `${copy.lastFetch} ${lastPublishEt} · ${copy.roundDuration} ${roundText} · ${copy.refreshInterval} ${intervalText}`;
-  const titleParts = [
-    `${copy.lastPublish} ${lastPublish ?? copy.noData}`,
-    lastPublish ? `${copy.local} ${formatTime(local, lastPublish)}` : null,
-    symSuccess ? `${snapshot.symbol} ${copy.lastSuccess} ${symSuccess}` : null
-  ].filter(Boolean);
-  freshness.title = titleParts.join(" · ");
+  const intervalText = formatIntervalSummary(info);
+  freshness.textContent = `${copy.lastFetch} ${snapTimeEt} · ${copy.roundDuration} ${roundText} · ${copy.refreshInterval} ${intervalText}`;
+  freshness.title = snapTime
+    ? `${snapshot.symbol} · ${copy.local} ${formatTime(local, snapTime)} · UTC ${snapTime}`
+    : copy.noData;
 
   const warning = byId("stale-warning");
   const status = evaluateStale({
     nowMs: currentNowMs(),
-    refreshSeconds: basisInfo.configuredSeconds,
-    effectiveRefreshSeconds: basisInfo.effectiveSeconds,
+    refreshSeconds: info.configuredSeconds,
+    healthRefreshSeconds: info.healthConfiguredSeconds,
+    effectiveRefreshSeconds: info.effectiveSeconds,
     health: healthState,
-    snapshot
+    snapshot,
+    fetchFailed: snapshotFetchFailed
   });
   warning.hidden = !status.stale;
-  warning.textContent = status.stale
-    ? copy.staleWarning(
+  if (!status.stale) {
+    warning.textContent = "";
+  } else if (status.reason === "fetch_failed") {
+    warning.textContent = copy.staleFetchFailed;
+  } else if (status.reason === "missing_time") {
+    warning.textContent = copy.staleMissingTime;
+  } else {
+    warning.textContent = copy.staleWarning(
       status.elapsedSeconds,
       status.thresholdSeconds,
       status.intervalSeconds,
       copy.staleBasis[status.basis] ?? copy.refreshInterval
-    )
-    : "";
+    );
+  }
 
   const versionNode = byId("session-table-version");
   versionNode.textContent = copy.sessionTableVersion(extractSessionTableVersion(healthState, snapshot?.symbol));
@@ -584,20 +653,24 @@ function renderFreshness() {
 function renderHealth(health, symbols = Object.keys(health.symbols ?? {})) {
   const state = (value, on, off) => value === true ? on : value === false ? off : copy.noData;
   const roundSec = getRoundSeconds(health);
-  const configuredSec = getConfiguredRefreshSeconds(currentConfig, health, configLimits);
-  const effectiveSec = getEffectiveRefreshSeconds(health);
+  const info = getRefreshInfo(currentConfig, health, configLimits);
+  const symbolList = Array.isArray(symbols) ? symbols : Object.keys(health.symbols ?? {});
+  const configuredDisplay = info.pending
+    ? copy.intervalPendingTile(number.format(info.configuredSeconds), number.format(info.healthConfiguredSeconds))
+    : (info.configuredSeconds !== null ? copy.seconds(info.configuredSeconds) : copy.noData);
+  const effectiveDisplay = info.effectiveSeconds !== null ? copy.seconds(info.effectiveSeconds) : copy.noData;
   byId("server-time").textContent = `${copy.serverTime} · ${health.server_time_utc ?? copy.noData}`;
   const fields = [
     [copy.lastRun, health.last_run_utc ?? copy.noData],
     [copy.lastPublish, health.last_publish_utc ?? copy.noData],
     [copy.roundDuration, roundSec != null ? copy.seconds(roundSec) : copy.noData],
-    [copy.configuredInterval, configuredSec != null ? copy.seconds(configuredSec) : copy.noData],
-    [copy.effectiveInterval, effectiveSec != null ? copy.seconds(effectiveSec) : copy.noData],
+    [copy.configuredInterval, configuredDisplay],
+    [copy.effectiveInterval, effectiveDisplay],
     [copy.marketOpen, state(health.market_open, copy.open, copy.closed)],
     [copy.opend, state(health.opend_reachable, copy.reachable, copy.unreachable)]
   ];
   byId("publish-health").replaceChildren(...fields.map(([label, value]) => metricTile(label, value)));
-  byId("symbol-health").replaceChildren(...symbols.map(symbol => {
+  byId("symbol-health").replaceChildren(...symbolList.map(symbol => {
     const record = health.symbols?.[symbol] ?? {};
     const failures = record.consecutive_failures == null ? copy.noData : integer.format(record.consecutive_failures);
     return element(
@@ -607,6 +680,22 @@ function renderHealth(health, symbols = Object.keys(health.symbols ?? {})) {
   }));
   renderFreshness();
   if (snapshot && !byId("dashboard").hidden) renderSummary(currentView());
+}
+
+function clearDisplayedSymbols() {
+  symbolIndex = [];
+  activeEntry = null;
+  snapshot = null;
+  snapshotFetchFailed = false;
+  setOptions("symbol", []);
+  byId("symbol").disabled = true;
+  setOptions("view", []);
+  byId("view").disabled = true;
+  byId("dashboard").hidden = true;
+  byId("sample-banner").hidden = true;
+  byId("snapshot-meta").textContent = "";
+  byId("status").textContent = copy.emptyIndex;
+  renderFreshness();
 }
 
 function setBackendUnavailableUI(message = copy.backendUnavailable) {
@@ -674,25 +763,30 @@ function scheduleRefresh() {
 }
 
 async function refreshDataRound() {
+  if (document.hidden || document.visibilityState === "hidden") return;
   if (!backendAvailable && snapshot?.data_source === "synthetic") return;
   let target = activeEntry;
   let forceFullRender = false;
   try {
     const index = await fetchJson("data/index.json", { cache: "no-store" });
-    if (Array.isArray(index) && index.length) {
-      symbolIndex = index;
-      const selected = byId("symbol").value || activeEntry?.symbol || "";
-      setOptions("symbol", index.map(entry => [entry.symbol, entry.symbol.split(".").at(-1)]));
-      byId("symbol").disabled = false;
-      const match = index.find(entry => entry.symbol === selected) ?? index[0];
-      byId("symbol").value = match.symbol;
-      forceFullRender = byId("dashboard").hidden || !activeEntry || activeEntry.symbol !== match.symbol;
-      target = match;
+    if (!Array.isArray(index)) throw new Error("Expected array in data/index.json");
+    if (index.length === 0) {
+      clearDisplayedSymbols();
+      return;
     }
+    symbolIndex = index;
+    const selected = byId("symbol").value || activeEntry?.symbol || "";
+    setOptions("symbol", index.map(entry => [entry.symbol, entry.symbol.split(".").at(-1)]));
+    byId("symbol").disabled = false;
+    const match = index.find(entry => entry.symbol === selected) ?? index[0];
+    byId("symbol").value = match.symbol;
+    forceFullRender = byId("dashboard").hidden || !activeEntry || activeEntry.symbol !== match.symbol;
+    target = match;
   } catch (error) {
-    // Keep the currently rendered dashboard and symbol selection on transient index errors.
+    // Keep currently rendered dashboard and symbol selection on transient index read errors.
     console.warn(error);
   }
+  if (document.hidden || document.visibilityState === "hidden") return;
   if (target) {
     await showSymbol(target, { background: !forceFullRender });
   }
@@ -733,6 +827,19 @@ function inRange(value, spec) {
   return true;
 }
 
+function renderConfigFieldErrors(errors) {
+  const form = byId("settings-form");
+  for (const node of form.querySelectorAll(".field-error")) node.remove();
+  const entries = Object.entries(errors ?? {});
+  if (!entries.length) return;
+  for (const [key, message] of entries) {
+    const hint = byId(`hint-${key}`);
+    if (hint?.parentElement) {
+      hint.insertAdjacentElement("afterend", element("small", copy.fieldErrorPrefix(message), "field-error"));
+    }
+  }
+}
+
 async function loadBackendConfig() {
   const form = byId("settings-form");
   const status = byId("settings-status");
@@ -759,20 +866,21 @@ async function loadBackendConfig() {
   reconnectBtn.disabled = true;
   status.textContent = settingsBound ? copy.reconnectingBackend : copy.settingsLoading;
   try {
-    const [configResponse] = await Promise.all([
-      fetchWithTimeout("/api/config", { cache: "no-store" }),
+    const [configResult] = await Promise.all([
+      fetchResponseJson("/api/config", { cache: "no-store" }),
       refreshHealthState()
     ]);
-    if (!configResponse.ok) {
-      setBackendUnavailableUI(configResponse.status === 500 ? copy.configLoadError : copy.backendUnavailable);
+    if (!configResult.ok) {
+      setBackendUnavailableUI(configResult.status === 500 ? copy.configLoadError : copy.backendUnavailable);
       return;
     }
-    const payload = await configResponse.json();
-    if (!Array.isArray(payload?.config?.symbols) || !payload?.limits?.symbols || !payload?.limits?.max_expiries) {
+    const payload = configResult.body;
+    if (!payload?.config || typeof payload.config !== "object" || !payload?.limits?.symbols || !payload?.limits?.max_expiries) {
       throw new Error("Unexpected configuration response");
     }
     currentConfig = payload.config;
     configLimits = payload.limits;
+    configErrors = payload.errors && typeof payload.errors === "object" ? payload.errors : {};
     backendAvailable = true;
     reconnectBtn.hidden = true;
   } catch {
@@ -841,14 +949,14 @@ async function loadBackendConfig() {
   activeRenderQInputs = renderQInputs;
 
   updateSettingsTiming = () => {
-    byId("settings-timing").textContent = copy.settingsTiming(
-      getConfiguredRefreshSeconds(),
-      getEffectiveRefreshSeconds()
-    );
+    byId("settings-timing").textContent = copy.settingsTiming(getRefreshInfo());
   };
 
   fillSettingsForm = config => {
-    symbolsInput.value = (config.symbols ?? defaultSymbols ?? []).join(", ");
+    const rawSymbols = config.symbols;
+    symbolsInput.value = Array.isArray(rawSymbols)
+      ? rawSymbols.join(", ")
+      : (rawSymbols == null ? (defaultSymbols ?? []).join(", ") : String(rawSymbols));
     for (const field of numericFields) {
       const value = config[field.key] ?? limits[field.key]?.default;
       byId(field.id).value = value ?? "";
@@ -860,17 +968,21 @@ async function loadBackendConfig() {
     const rValue = config.r;
     rInput.value = rValue == null ? "" : String(rValue);
     qDraft = {};
-    for (const [sym, value] of Object.entries(config.q ?? {})) {
-      if (value != null) qDraft[sym] = String(value);
+    if (config.q && typeof config.q === "object" && !Array.isArray(config.q)) {
+      for (const [sym, value] of Object.entries(config.q)) {
+        if (value != null) qDraft[sym] = String(value);
+      }
     }
     renderQInputs();
     updateSettingsTiming();
   };
 
   fillSettingsForm(currentConfig);
+  renderConfigFieldErrors(configErrors);
   renderHealth(healthState, currentConfig.symbols);
   form.hidden = false;
-  status.textContent = "";
+  const errorMessages = Object.values(configErrors);
+  status.textContent = errorMessages.length ? copy.configInvalidBanner(errorMessages.join("；")) : "";
   scheduleRefresh();
 
   if (settingsBound) return;
@@ -891,7 +1003,8 @@ async function loadBackendConfig() {
       return;
     }
 
-    const next = { ...currentConfig, symbols: list };
+    // Build only known schema keys so unknown legacy keys on disk are never re-submitted.
+    const next = { symbols: list };
     for (const field of numericFields) {
       const input = byId(field.id);
       const spec = configLimits[field.key] ?? {};
@@ -949,15 +1062,17 @@ async function loadBackendConfig() {
     setFormDisabled(true);
     status.textContent = copy.savingSettings;
     try {
-      const response = await fetchWithTimeout("/api/config", {
+      const result = await fetchResponseJson("/api/config", {
         method: "PUT",
         headers: { "Content-Type": "application/json", "X-GEX-Request": "1" },
         body: JSON.stringify(next)
       });
-      if (response.ok) {
+      if (result.ok) {
         backendAvailable = true;
         reconnectBtn.hidden = true;
-        currentConfig = await response.json();
+        currentConfig = result.body;
+        configErrors = {};
+        renderConfigFieldErrors(configErrors);
         fillSettingsForm(currentConfig);
         renderHealth(healthState, currentConfig.symbols);
         void refreshHealthState();
@@ -965,14 +1080,8 @@ async function loadBackendConfig() {
         scheduleRefresh();
         status.textContent = copy.savedSettings;
       } else {
-        let detail = "";
-        try {
-          const body = await response.json();
-          if (typeof body?.error === "string") detail = body.error;
-        } catch {
-          // Ignore non-JSON error body.
-        }
-        status.textContent = copy.saveError(response.status, detail);
+        const detail = typeof result.body?.error === "string" ? result.body.error : "";
+        status.textContent = copy.saveError(result.status, detail);
       }
     } catch {
       status.textContent = copy.saveError();
@@ -1008,6 +1117,7 @@ async function showSymbol(entry, { background = false } = {}) {
     }
     const previousView = background ? byId("view").value : "";
     snapshot = result;
+    snapshotFetchFailed = false;
     coverageThreshold = result.params.coverage_warn ?? entry.coverage_warn;
     byId("sample-banner").hidden = result.data_source !== "synthetic";
     setOptions("view", [
@@ -1031,10 +1141,16 @@ async function showSymbol(entry, { background = false } = {}) {
     renderFreshness();
   } catch (error) {
     if (sequence !== loadSequence) return;
-    if (!background) {
+    if (background) {
+      snapshotFetchFailed = true;
+      renderFreshness();
+    } else {
+      snapshot = null;
+      snapshotFetchFailed = false;
       byId("dashboard").hidden = true;
       byId("view").disabled = true;
       byId("status").textContent = copy.loadError;
+      renderFreshness();
     }
     console.error(error);
   }
@@ -1106,11 +1222,15 @@ async function start() {
   });
   try {
     const index = await fetchJson("data/index.json", { cache: "no-store" });
-    if (!index.length) throw new Error("No results in sample index");
-    symbolIndex = index;
-    setOptions("symbol", index.map(entry => [entry.symbol, entry.symbol.split(".").at(-1)]));
-    byId("symbol").disabled = false;
-    await showSymbol(index[0]);
+    if (!Array.isArray(index)) throw new Error("Expected array in data/index.json");
+    if (!index.length) {
+      clearDisplayedSymbols();
+    } else {
+      symbolIndex = index;
+      setOptions("symbol", index.map(entry => [entry.symbol, entry.symbol.split(".").at(-1)]));
+      byId("symbol").disabled = false;
+      await showSymbol(index[0]);
+    }
   } catch (error) {
     byId("status").textContent = copy.loadError;
     console.error(error);
@@ -1127,9 +1247,7 @@ if (typeof module !== "undefined" && module.exports) {
     formatSpotSource,
     extractSessionTableVersion,
     evaluateStale,
-    getConfiguredRefreshSeconds,
-    getEffectiveRefreshSeconds,
-    getStaleBasis,
+    getRefreshInfo,
     getRefreshSeconds,
     getRoundSeconds,
     formatIntervalSummary,

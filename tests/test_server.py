@@ -47,6 +47,7 @@ def test_loopback_config_and_health(api):
         "symbols": ["US.SPY", "US.QQQ"], "max_expiries": 10, "history_every_minutes": 15,
         "history_retention_days": 7, "history_min_free_gb": 2,
     }
+    assert body["errors"] == {}
     assert body["limits"] == _storage.CONFIG_SCHEMA
     assert body["limits"]["symbols"]["max_items"] == 5
     assert body["limits"]["max_expiries"] == {"type": "integer", "min": 1, "max": 20, "default": 10}
@@ -134,7 +135,7 @@ def test_invalid_configuration_leaves_existing_file(api, body):
     assert api.config_path.read_bytes() == before
 
 
-@pytest.mark.parametrize("original", [None, b"{", b'{"max_expiries":0}'])
+@pytest.mark.parametrize("original", [None, b"{", b"[]"])
 def test_unreadable_configuration_is_never_replaced(api, original):
     path = api.config_path
     if original is None:
@@ -166,9 +167,9 @@ def test_config_limit_and_atomic_save_updates_history(api, monkeypatch):
     real_replace = _storage.os.replace
     fsync = Mock(wraps=real_fsync)
 
-    def load_config(target):
+    def read_raw(target):
         assert api.config_lock.locked()
-        return _storage.load_config(target)
+        return _storage.read_config_raw(target)
 
     def replace(source, target):
         assert api.config_lock.locked()
@@ -179,7 +180,7 @@ def test_config_limit_and_atomic_save_updates_history(api, monkeypatch):
         fsync.assert_called_once()
         real_replace(source, target)
 
-    monkeypatch.setattr(server, "load_config", load_config)
+    monkeypatch.setattr(server, "read_config_raw", read_raw)
     monkeypatch.setattr(_storage.os, "fsync", fsync)
     monkeypatch.setattr(_storage.os, "replace", replace)
     headers = HEADERS | {"Content-Type": "application/json; charset=utf-8"}
@@ -191,12 +192,47 @@ def test_config_limit_and_atomic_save_updates_history(api, monkeypatch):
     assert list(path.parent.iterdir()) == [path]
 
 
-def test_put_omitting_history_keeps_existing_values(api):
+def test_legacy_invalid_config_can_be_read_and_repaired(api):
+    legacy = {"symbols": ["US.IWM"], "max_expiries": 25, "history_min_free_gb": 0}
+    api.config_path.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+
+    status, _, body = request(api, "GET", "/api/config")
+    assert status == 200
+    assert body["config"]["symbols"] == ["US.IWM"]
+    assert body["config"]["max_expiries"] == 25
+    assert body["config"]["history_min_free_gb"] == 0
+    assert {"max_expiries", "history_min_free_gb", "q"} == set(body["errors"])
+
+    # Invalid PUT still returns 400 and preserves the existing file.
+    before = api.config_path.read_bytes()
+    status, _, err = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(legacy).encode())
+    assert status == 400
+    assert err["error"]
+    assert api.config_path.read_bytes() == before
+
+    # Valid PUT repairs the legacy config without failing on old invalid values.
+    repaired = {
+        "symbols": ["US.IWM"],
+        "max_expiries": 10,
+        "q": {"US.IWM": 0.013},
+        "history_min_free_gb": 2,
+    }
+    status, _, saved = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(repaired).encode())
+    assert status == 200
+    assert saved == _storage.DEFAULT_CONFIG | repaired
+    status, _, after = request(api, "GET", "/api/config")
+    assert status == 200
+    assert after["errors"] == {}
+
+    # Unknown legacy key + invalid value can also be inspected via GET and replaced via PUT.
+    api.config_path.write_text('{"symbols":["US.SPY"],"max_expiries":0,"legacy_key":1}\n', encoding="utf-8")
+    status, _, body = request(api, "GET", "/api/config")
+    assert status == 200
+    assert {"max_expiries", "legacy_key"} == set(body["errors"])
     status, _, saved = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(EDIT).encode())
     assert status == 200
-    assert saved == _storage.DEFAULT_CONFIG | EDIT | {
-        "history_every_minutes": 15, "history_retention_days": 7, "history_min_free_gb": 2,
-    }
+    assert "legacy_key" not in saved
+    assert saved == _storage.DEFAULT_CONFIG | EDIT
 
 
 def test_put_new_config_keys_success_and_failure(api):

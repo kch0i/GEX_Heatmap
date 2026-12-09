@@ -58,8 +58,11 @@ def test_web_full_settings_safe_dom_and_refresh_pause():
     assert "clearRefreshTimer" in js
     assert "X-GEX-Request" in js
     assert "AbortController" in js
+    assert "fetchResponseJson" in js
     assert "dataRefreshInFlight" in js
     assert "healthRefreshInFlight" in js
+    assert "clearDisplayedSymbols" in js
+    assert "snapshotFetchFailed" in js
     assert "last_publish_utc" in js
     assert "effective_refresh_seconds" in js
     assert "允许取数" in js and "未启用取数" in js
@@ -98,6 +101,8 @@ const baseMs = Date.parse("2026-12-09T20:00:00Z");
 const fresh = app.evaluateStale({
   nowMs: baseMs,
   refreshSeconds: 30,
+  healthRefreshSeconds: 30,
+  effectiveRefreshSeconds: 30,
   health: {
     last_run_utc: "2026-12-09T19:59:00Z",
     symbols: { "US.SPY": { fetching: true, last_success_utc: "2026-12-09T19:59:00Z" } }
@@ -106,25 +111,32 @@ const fresh = app.evaluateStale({
 });
 assert.strictEqual(fresh.stale, false);
 
-const staleRun = app.evaluateStale({
+// Health being fresh must NOT hide a stale rendered snapshot!
+const staleSnapshotFreshHealth = app.evaluateStale({
   nowMs: baseMs,
-  refreshSeconds: 30,
-  health: { last_run_utc: "2026-12-09T19:58:00Z", symbols: {} },
-  snapshot: null
-});
-assert.strictEqual(staleRun.stale, true);
-assert.strictEqual(staleRun.thresholdSeconds, 90);
-
-const staleFetching = app.evaluateStale({
-  nowMs: baseMs,
-  refreshSeconds: 30,
+  refreshSeconds: 15,
+  healthRefreshSeconds: 15,
+  effectiveRefreshSeconds: 15,
   health: {
-    last_run_utc: "2026-12-09T19:59:50Z",
-    symbols: { "US.SPY": { fetching: true } }
+    last_run_utc: "2026-12-09T19:59:58Z",
+    symbols: { "US.SPY": { fetching: true, last_success_utc: "2026-12-09T19:59:58Z" } }
   },
   snapshot: { symbol: "US.SPY", data_source: "futu_opend", fetch_finished_utc: "2026-12-09T19:57:00Z" }
 });
-assert.strictEqual(staleFetching.stale, true);
+assert.strictEqual(staleSnapshotFreshHealth.stale, true);
+assert.strictEqual(staleSnapshotFreshHealth.reason, "expired");
+assert.strictEqual(staleSnapshotFreshHealth.thresholdSeconds, 45);
+
+// Result fetch failure must immediately flag stale even if existing snapshot is recent.
+const fetchFailure = app.evaluateStale({
+  nowMs: baseMs,
+  refreshSeconds: 30,
+  health: {},
+  snapshot: { symbol: "US.SPY", data_source: "futu_opend", fetch_finished_utc: "2026-12-09T19:59:55Z" },
+  fetchFailed: true
+});
+assert.strictEqual(fetchFailure.stale, true);
+assert.strictEqual(fetchFailure.reason, "fetch_failed");
 
 const closedSession = app.evaluateStale({
   nowMs: baseMs,
@@ -140,12 +152,14 @@ assert.strictEqual(closedSession.stale, false);
 const noInterval = app.evaluateStale({ nowMs: baseMs, refreshSeconds: null, health: {}, snapshot: null });
 assert.strictEqual(noInterval.stale, false);
 
+// Rate-limited effective interval matching configured refresh_seconds.
 const effectiveFresh = app.evaluateStale({
   nowMs: baseMs,
   refreshSeconds: 15,
+  healthRefreshSeconds: 15,
   effectiveRefreshSeconds: 34,
-  health: { last_run_utc: "2026-12-09T19:58:40Z", symbols: {} },
-  snapshot: null
+  health: { symbols: { "US.SPY": { fetching: true } } },
+  snapshot: { symbol: "US.SPY", data_source: "futu_opend", fetch_finished_utc: "2026-12-09T19:58:40Z" }
 });
 assert.strictEqual(effectiveFresh.stale, false);
 assert.strictEqual(effectiveFresh.thresholdSeconds, 102);
@@ -154,16 +168,48 @@ assert.strictEqual(effectiveFresh.basis, "effective");
 const effectiveStale = app.evaluateStale({
   nowMs: baseMs,
   refreshSeconds: 15,
+  healthRefreshSeconds: 15,
   effectiveRefreshSeconds: 34,
-  health: { last_run_utc: "2026-12-09T19:58:10Z", symbols: {} },
-  snapshot: null
+  health: { symbols: { "US.SPY": { fetching: true } } },
+  snapshot: { symbol: "US.SPY", data_source: "futu_opend", fetch_finished_utc: "2026-12-09T19:58:10Z" }
 });
 assert.strictEqual(effectiveStale.stale, true);
 assert.strictEqual(effectiveStale.thresholdSeconds, 102);
 assert.strictEqual(effectiveStale.basis, "effective");
 
-const intervalText = app.formatIntervalSummary(15, 34);
-assert(intervalText.includes("15") && intervalText.includes("34"), intervalText);
+const rateLimitedInfo = app.getRefreshInfo(
+  { refresh_seconds: 15 },
+  { refresh_seconds: 15, effective_refresh_seconds: 34 },
+  null
+);
+assert.strictEqual(rateLimitedInfo.pending, false);
+assert.strictEqual(rateLimitedInfo.rateLimited, true);
+const rateLimitedText = app.formatIntervalSummary(rateLimitedInfo);
+assert(rateLimitedText.includes("15") && rateLimitedText.includes("34") && rateLimitedText.includes("限频调整"), rateLimitedText);
+
+// Pending config change (15 -> 300 while health still reports 15) must NOT claim rate-limiting!
+const pendingInfo = app.getRefreshInfo(
+  { refresh_seconds: 300 },
+  { refresh_seconds: 15, effective_refresh_seconds: 15 },
+  null
+);
+assert.strictEqual(pendingInfo.pending, true);
+assert.strictEqual(pendingInfo.rateLimited, false);
+assert.strictEqual(pendingInfo.activeSeconds, 15);
+const pendingText = app.formatIntervalSummary(pendingInfo);
+assert(pendingText.includes("15") && pendingText.includes("300") && pendingText.includes("下轮生效"), pendingText);
+assert(!pendingText.includes("限频调整"), pendingText);
+
+const pendingStale = app.evaluateStale({
+  nowMs: baseMs,
+  refreshSeconds: 300,
+  healthRefreshSeconds: 15,
+  effectiveRefreshSeconds: 15,
+  health: { symbols: { "US.SPY": { fetching: true } } },
+  snapshot: { symbol: "US.SPY", data_source: "futu_opend", fetch_finished_utc: "2026-12-09T19:59:00Z" }
+});
+assert.strictEqual(pendingStale.stale, true);
+assert.strictEqual(pendingStale.thresholdSeconds, 45);
 console.log(JSON.stringify({ ok: true }));
 """
     result = subprocess.run(

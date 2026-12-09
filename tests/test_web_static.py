@@ -1,6 +1,9 @@
 """Check required disclosures and local-only web resources."""
 
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -30,3 +33,112 @@ def test_static_files_use_local_resources_and_neutral_copy():
         assert all(word not in source for word in ("买入", "卖出", "推荐")), name
         source = source.replace('"http://www.w3.org/2000/svg"', '"SVG namespace"')
         assert not re.search(r"https?://|(?:[=\"'(]\s*)//[\w.-]", source), name
+
+
+def test_web_full_settings_safe_dom_and_refresh_pause():
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    js = (WEB / "app.js").read_text(encoding="utf-8")
+
+    # Never inject dynamic content with HTML string concatenation.
+    assert not re.search(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b", js)
+
+    # All 12 config controls + freshness/session display elements exist.
+    required_ids = [
+        "settings-symbols", "max-expiries", "refresh-seconds", "close-buffer-minutes",
+        "fetch-premarket", "fetch-overnight", "param-r", "param-q-list", "aggregate-first-n",
+        "history-every-minutes", "history-retention-days", "history-min-free-gb",
+        "freshness-meta", "stale-warning", "session-table-version",
+    ]
+    for element_id in required_ids:
+        assert f'id="{element_id}"' in html, element_id
+
+    # Auto-refresh pauses on hidden tab and resumes on visible tab.
+    assert "visibilitychange" in js
+    assert "document.hidden" in js
+    assert "clearRefreshTimer" in js
+    assert "X-GEX-Request" in js
+
+
+def test_web_js_session_and_stale_helpers():
+    node = shutil.which("node")
+    if node is None:
+        return
+    script = r"""
+const assert = require("assert");
+const app = require(process.argv[1]);
+
+assert.strictEqual(app.formatSession("premarket"), "盘前");
+assert.strictEqual(app.formatSession("regular"), "盘中");
+assert.strictEqual(app.formatSession("extended"), "盘后");
+assert.strictEqual(app.formatSession("close_buffer"), "盘后");
+assert.strictEqual(app.formatSession("overnight"), "夜盘");
+assert.strictEqual(app.formatSession("closed"), "休市");
+assert.strictEqual(app.formatSession(undefined), "无数据");
+assert.strictEqual(app.formatSession(null), "无数据");
+
+assert.strictEqual(app.formatSpotSource("last_price"), "最新价");
+assert.strictEqual(app.formatSpotSource("after_price"), "盘后价");
+assert.strictEqual(app.formatSpotSource("pre_price"), "盘前价");
+assert.strictEqual(app.formatSpotSource("overnight_price"), "夜盘价");
+assert.strictEqual(app.formatSpotSource(undefined), "无数据");
+
+assert.strictEqual(
+  app.extractSessionTableVersion({ symbols: { "US.SPY": { session_table_version: "2026-12-09" } } }, "US.SPY"),
+  "2026-12-09"
+);
+assert.strictEqual(app.extractSessionTableVersion({}, "US.SPY"), "无数据");
+
+const baseMs = Date.parse("2026-12-09T20:00:00Z");
+const fresh = app.evaluateStale({
+  nowMs: baseMs,
+  refreshSeconds: 30,
+  health: {
+    last_run_utc: "2026-12-09T19:59:00Z",
+    symbols: { "US.SPY": { fetching: true, last_success_utc: "2026-12-09T19:59:00Z" } }
+  },
+  snapshot: { symbol: "US.SPY", data_source: "futu_opend", fetch_finished_utc: "2026-12-09T19:59:00Z" }
+});
+assert.strictEqual(fresh.stale, false);
+
+const staleRun = app.evaluateStale({
+  nowMs: baseMs,
+  refreshSeconds: 30,
+  health: { last_run_utc: "2026-12-09T19:58:00Z", symbols: {} },
+  snapshot: null
+});
+assert.strictEqual(staleRun.stale, true);
+assert.strictEqual(staleRun.thresholdSeconds, 90);
+
+const staleFetching = app.evaluateStale({
+  nowMs: baseMs,
+  refreshSeconds: 30,
+  health: {
+    last_run_utc: "2026-12-09T19:59:50Z",
+    symbols: { "US.SPY": { fetching: true } }
+  },
+  snapshot: { symbol: "US.SPY", data_source: "futu_opend", fetch_finished_utc: "2026-12-09T19:57:00Z" }
+});
+assert.strictEqual(staleFetching.stale, true);
+
+const closedSession = app.evaluateStale({
+  nowMs: baseMs,
+  refreshSeconds: 30,
+  health: {
+    last_run_utc: "2026-12-09T19:59:50Z",
+    symbols: { "US.SPY": { fetching: false } }
+  },
+  snapshot: { symbol: "US.SPY", data_source: "futu_opend", fetch_finished_utc: "2026-12-09T10:00:00Z" }
+});
+assert.strictEqual(closedSession.stale, false);
+
+const noInterval = app.evaluateStale({ nowMs: baseMs, refreshSeconds: null, health: {}, snapshot: null });
+assert.strictEqual(noInterval.stale, false);
+console.log(JSON.stringify({ ok: true }));
+"""
+    result = subprocess.run(
+        [node, "-e", script, str(WEB / "app.js")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(result.stdout) == {"ok": True}

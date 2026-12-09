@@ -15,6 +15,7 @@
       <div>
         <h1 data-copy="title"></h1>
         <p id="snapshot-meta" class="meta"></p>
+        <p id="freshness-meta" class="meta"></p>
       </div>
       <div class="controls">
         <label><span data-copy="symbol"></span><select id="symbol" disabled></select></label>
@@ -22,6 +23,7 @@
         <label><span data-copy="colors"></span><select id="colors"></select></label>
       </div>
     </header>
+    <p id="stale-warning" class="notice stale-warning" role="alert" hidden></p>
     <p id="status" role="status"></p>
     <div id="dashboard" hidden>
       <section class="panel summary" aria-labelledby="summary-title">
@@ -74,19 +76,37 @@
       </div>
       <p id="settings-status" role="status" class="meta"></p>
       <form id="settings-form" hidden>
-        <div class="controls settings-controls">
-          <label><span data-copy="settingsSymbols"></span><input id="settings-symbols" type="text" required aria-describedby="symbols-help" spellcheck="false"></label>
-          <label><span data-copy="maxExpiries"></span><input id="max-expiries" type="number" step="1" required></label>
-          <button id="save-settings" type="submit" data-copy="saveSettings"></button>
+        <div class="settings-grid">
+          <label class="wide"><span data-copy="settingsSymbols"></span><input id="settings-symbols" type="text" required aria-describedby="hint-symbols" spellcheck="false"><small id="hint-symbols" class="field-hint"></small></label>
+          <label><span data-copy="maxExpiries"></span><input id="max-expiries" type="number" step="1" required aria-describedby="hint-max_expiries"><small id="hint-max_expiries" class="field-hint"></small></label>
+          <label><span data-copy="refreshSeconds"></span><input id="refresh-seconds" type="number" step="1" required aria-describedby="hint-refresh_seconds"><small id="hint-refresh_seconds" class="field-hint"></small></label>
+          <label><span data-copy="closeBufferMinutes"></span><input id="close-buffer-minutes" type="number" step="1" required aria-describedby="hint-close_buffer_minutes"><small id="hint-close_buffer_minutes" class="field-hint"></small></label>
+          <label class="settings-toggle"><span class="toggle-row"><input id="fetch-premarket" type="checkbox" aria-describedby="hint-fetch_premarket"><span data-copy="fetchPremarket"></span></span><small id="hint-fetch_premarket" class="field-hint"></small></label>
+          <label class="settings-toggle"><span class="toggle-row"><input id="fetch-overnight" type="checkbox" aria-describedby="hint-fetch_overnight"><span data-copy="fetchOvernight"></span></span><small id="hint-fetch_overnight" class="field-hint"></small></label>
+          <label><span data-copy="paramR"></span><input id="param-r" type="number" step="any" aria-describedby="hint-r"><small id="hint-r" class="field-hint"></small></label>
+          <label><span data-copy="aggregateFirstN"></span><input id="aggregate-first-n" type="number" step="1" required aria-describedby="hint-aggregate_first_n"><small id="hint-aggregate_first_n" class="field-hint"></small></label>
+          <label><span data-copy="historyEveryMinutes"></span><input id="history-every-minutes" type="number" step="1" required aria-describedby="hint-history_every_minutes"><small id="hint-history_every_minutes" class="field-hint"></small></label>
+          <label><span data-copy="historyRetentionDays"></span><input id="history-retention-days" type="number" step="1" required aria-describedby="hint-history_retention_days"><small id="hint-history_retention_days" class="field-hint"></small></label>
+          <label><span data-copy="historyMinFreeGb"></span><input id="history-min-free-gb" type="number" step="any" required aria-describedby="hint-history_min_free_gb"><small id="hint-history_min_free_gb" class="field-hint"></small></label>
         </div>
-        <p id="symbols-help" class="meta"></p>
-        <p class="meta" data-copy="settingsTiming"></p>
+        <fieldset class="q-fieldset">
+          <legend data-copy="paramQ"></legend>
+          <small id="hint-q" class="field-hint"></small>
+          <div id="param-q-list" class="q-grid"></div>
+        </fieldset>
+        <div class="settings-actions">
+          <button id="save-settings" type="submit" data-copy="saveSettings"></button>
+          <p id="settings-timing" class="meta"></p>
+        </div>
       </form>
       <dl id="publish-health" class="settings-health"></dl>
       <ul id="symbol-health" class="settings-symbol-health"></ul>
     </section>
     <section class="panel notes" aria-labelledby="notes-title">
-      <h2 id="notes-title" data-copy="notes"></h2>
+      <div class="panel-head">
+        <h2 id="notes-title" data-copy="notes"></h2>
+        <p id="session-table-version" class="meta"></p>
+      </div>
       <ul id="method-notes">
         <li>GEX、Gamma Flip、零 Gamma 和 Call / Put Wall 都是估算。真实持仓和未来价格方向无法由这些数字确定。</li>
         <li>做市商方向基于客户做多 Put、做空 Call 的假设。实际情况和敞口符号都可能反转。</li>

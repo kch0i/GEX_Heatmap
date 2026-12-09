@@ -88,7 +88,17 @@ select, .settings input, .settings button {
 .panel-head { margin-bottom: 10px; gap: 4px 12px; }
 .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(116px, 1fr)); gap: 6px; }
 .metrics > div { min-width: 0; padding: 8px 10px; background: var(--soft); border-radius: 6px; }
+.metrics .spot-tile { grid-column: span 2; }
 .metrics dd { font-size: 19px; font-weight: 650; color: var(--sign-color, var(--text)); }
+.session-badge {
+  display: inline-block;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 600;
+}
 .charts { display: grid; grid-template-columns: minmax(0, 0.96fr) minmax(0, 1.04fr); gap: 12px; margin: 12px 0; }
 .chart-head { min-height: 41px; align-items: flex-start; }
 .chart-info { min-height: 24px; }
@@ -127,13 +137,28 @@ svg text { fill: var(--muted); font-family: inherit; }
 .flip { --mark-color: var(--flip); stroke-dasharray: 8 2 2 2; }
 .zero { --mark-color: var(--zero); stroke-dasharray: 4 4; }
 .notice { margin-bottom: 8px; padding: 5px 9px; background: var(--warn-bg); color: var(--warn-text); border-radius: 4px; font-size: 13px; }
+.stale-warning {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--warn-text) 35%, transparent);
+  border-left: 4px solid var(--warn-text);
+  font-weight: 650;
+}
 .heat-scale { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px 8px; }
 .quality { margin-bottom: 12px; }
 .quality .metrics dd { font-size: 17px; }
 .settings { margin-bottom: 12px; }
-.settings-controls { align-items: end; margin-bottom: 4px; }
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 10px 12px; margin-bottom: 10px; }
+.settings-grid label, .q-grid label { display: grid; gap: 3px; align-content: start; font-size: 12px; color: var(--muted); }
+.settings-grid label.wide { grid-column: span 2; }
 .settings input { width: 100%; }
-#max-expiries { max-width: 12em; }
+.settings-toggle .toggle-row { display: flex; align-items: center; gap: 6px; min-height: 35px; color: var(--text); font-size: 14px; }
+.settings input[type="checkbox"] { width: auto; min-height: auto; accent-color: var(--accent); }
+.field-hint { font-size: 11px; color: var(--muted); }
+.q-fieldset { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 0 0 10px; }
+.q-fieldset legend { padding: 0 4px; font-size: 12px; color: var(--muted); }
+.q-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 8px; margin-top: 6px; }
+.settings-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 6px; }
 .settings button { color: var(--accent); }
 .settings button:disabled { opacity: 0.65; }
 #settings-status:not(:empty) { margin: 6px 0; }
@@ -169,6 +194,7 @@ svg text { fill: var(--muted); font-family: inherit; }
   .controls label { flex: 1 1 auto; min-width: 0; }
   .controls select { width: 100%; font-size: 12px; }
   .metrics { grid-template-columns: repeat(auto-fit, minmax(95px, 1fr)); }
+  .metrics .spot-tile, .settings-grid label.wide { grid-column: auto; }
   .metrics dd { font-size: 17px; }
   .plot-scroll { max-height: 330px; }
   .notes { font-size: 13px; }

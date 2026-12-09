@@ -48,7 +48,26 @@ def test_loopback_config_and_health(api):
         "history_retention_days": 7, "history_min_free_gb": 2,
     }
     assert body["limits"]["symbols"]["max_items"] == 5
-    assert body["limits"]["max_expiries"] == {"min": 1}
+    assert body["limits"]["max_expiries"] == {"type": "integer", "min": 1, "max": 20, "default": 10}
+    expected_keys = {
+        "symbols", "max_expiries", "refresh_seconds", "close_buffer_minutes",
+        "fetch_premarket", "fetch_overnight", "r", "q", "aggregate_first_n",
+        "history_every_minutes", "history_retention_days", "history_min_free_gb",
+    }
+    assert expected_keys.issubset(body["limits"])
+    assert body["limits"]["refresh_seconds"] == {"type": "integer", "min": 15, "max": 300, "default": 30}
+    assert body["limits"]["close_buffer_minutes"] == {"type": "integer", "min": 0, "max": 15, "default": 5}
+    assert body["limits"]["fetch_premarket"] == {"type": "boolean", "default": False}
+    assert body["limits"]["fetch_overnight"] == {"type": "boolean", "default": False}
+    assert body["limits"]["r"]["nullable"] is True
+    assert body["limits"]["r"]["default"] is None
+    assert body["limits"]["r"]["spec_default"] == 0.04
+    assert body["limits"]["q"]["default"] == {}
+    assert body["limits"]["q"]["spec_defaults"]["US.SPY"] == 0.012
+    assert body["limits"]["aggregate_first_n"]["default"] == 5
+    assert body["limits"]["history_every_minutes"] == {"type": "integer", "min": 1, "max": 60, "default": 5}
+    assert body["limits"]["history_retention_days"] == {"type": "integer", "min": 1, "max": 365, "default": 30}
+    assert body["limits"]["history_min_free_gb"] == {"type": "number", "min": 0.5, "max": 100, "default": 2}
 
     status, _, body = request(api, "GET", "/api/health")
     assert status == 200
@@ -56,8 +75,17 @@ def test_loopback_config_and_health(api):
     assert timestamp.utcoffset() == timedelta(0)
     assert body == {"available": False}
 
-    health = {"last_run_utc": "2026-12-08T20:00:00Z", "market_open": False, "opend_reachable": None,
-              "symbols": {"US.SPY": {"last_success_utc": None, "consecutive_failures": 0}}}
+    health = {
+        "last_run_utc": "2026-12-08T20:00:00Z", "market_open": False, "opend_reachable": None,
+        "refresh_seconds": 30, "last_round_seconds": 2.5,
+        "symbols": {
+            "US.SPY": {
+                "last_success_utc": None, "consecutive_failures": 0,
+                "session": "extended", "fetching": True,
+                "spot_source": "after_price", "session_table_version": "2026-12-09",
+            }
+        },
+    }
     api.health_path.write_text(json.dumps(health), encoding="utf-8")
     status, _, body = request(api, "GET", "/api/health")
     assert status == 200
@@ -135,10 +163,11 @@ def test_unreadable_configuration_is_never_replaced(api, original):
         assert path.read_bytes() == original
 
 
-def test_config_limit_and_atomic_save_preserves_history(api, monkeypatch):
+def test_config_limit_and_atomic_save_updates_history(api, monkeypatch):
     path = api.config_path
     before = path.read_bytes()
-    payload = json.dumps(EDIT | {"history_every_minutes": 1, "history_retention_days": 60}).encode()
+    updated = EDIT | {"history_every_minutes": 1, "history_retention_days": 60, "history_min_free_gb": 3.5}
+    payload = json.dumps(updated).encode()
     padded = payload.ljust(16_384)
     status, _, _ = request(api, "PUT", "/api/config", headers=HEADERS, body=padded + b" ")
     assert status == 413
@@ -168,11 +197,54 @@ def test_config_limit_and_atomic_save_preserves_history(api, monkeypatch):
     status, _, saved = request(api, "PUT", "/api/config", headers=headers, body=padded)
     assert status == 200
     assert not api.config_lock.locked()
-    assert saved == json.loads(path.read_bytes()) == EDIT | {
-        "history_every_minutes": 15, "history_retention_days": 7, "history_min_free_gb": 2,
-    }
+    assert saved == json.loads(path.read_bytes()) == updated
     assert S_IMODE(path.stat().st_mode) == 0o644
     assert list(path.parent.iterdir()) == [path]
+
+
+def test_put_omitting_history_keeps_existing_values(api):
+    status, _, saved = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(EDIT).encode())
+    assert status == 200
+    assert saved == EDIT | {
+        "history_every_minutes": 15, "history_retention_days": 7, "history_min_free_gb": 2,
+    }
+
+
+def test_put_new_config_keys_success_and_failure(api, monkeypatch):
+    full_config = {
+        "symbols": ["US.SPY", "US.IWM"],
+        "max_expiries": 12,
+        "refresh_seconds": 20,
+        "close_buffer_minutes": 8,
+        "fetch_premarket": True,
+        "fetch_overnight": False,
+        "r": 0.045,
+        "q": {"US.IWM": 0.013},
+        "aggregate_first_n": 3,
+        "history_every_minutes": 10,
+        "history_retention_days": 90,
+        "history_min_free_gb": 4.5,
+    }
+
+    def fake_validate(config):
+        if config.get("refresh_seconds", 30) < 15:
+            raise ValueError("refresh_seconds must be between 15 and 300")
+        return dict(config)
+
+    monkeypatch.setattr(server, "validate_config", fake_validate)
+    monkeypatch.setattr(server, "load_config", lambda target: fake_validate(json.loads(target.read_text(encoding="utf-8"))))
+
+    status, _, saved = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(full_config).encode())
+    assert status == 200
+    assert saved == full_config
+    assert json.loads(api.config_path.read_text(encoding="utf-8")) == full_config
+
+    before = api.config_path.read_bytes()
+    bad_config = full_config | {"refresh_seconds": 5}
+    status, _, error = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(bad_config).encode())
+    assert status == 400
+    assert "refresh_seconds" in error["error"]
+    assert api.config_path.read_bytes() == before
 
 
 def test_write_error_returns_500_and_keeps_config(api, monkeypatch):

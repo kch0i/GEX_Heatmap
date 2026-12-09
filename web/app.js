@@ -6,17 +6,58 @@ const copy = {
   symbol: "标的", view: "视图", colors: "配色", metric: "敞口指标",
   summary: "关键数值", strikeChart: "行权价敞口", heatChart: "到期日热力图",
   quality: "数据质量", notes: "口径与风险",
-  settings: "取数配置", settingsSymbols: "取数标的", maxExpiries: "最多读取到期日数", saveSettings: "保存配置",
+  settings: "取数配置", settingsSymbols: "取数标的", maxExpiries: "最多读取到期日数",
+  refreshSeconds: "刷新间隔（秒）", closeBufferMinutes: "收盘缓冲（分钟）",
+  fetchPremarket: "盘前取数", fetchOvernight: "夜盘取数",
+  paramR: "无风险利率 r", paramQ: "各标的股息率 q", aggregateFirstN: "合计前 N 个到期日",
+  historyEveryMinutes: "历史归档间隔（分钟）", historyRetentionDays: "历史保留天数",
+  historyMinFreeGb: "历史最低剩余磁盘（GB）",
+  saveSettings: "保存配置",
   settingsLoading: "正在读取配置…", backendUnavailable: "后端不可用", configLoadError: "无法读取配置",
-  symbolsHelp: (min, max) => `填写 ${min}–${max} 个不同的美股标的（如 US.SPY），用逗号或空格分隔。`,
-  invalidExpiries: min => `到期日数须为不小于 ${min} 的整数。`,
-  settingsTiming: "改动从下一轮取数开始生效（约 1 分钟）。",
+  symbolsHelp: (min, max, def) => `范围 ${min}–${max} 个不重复美股标的（如 US.SPY），逗号或空格分隔 · 默认 ${def}`,
+  rangeAndDefault: (range, def) => `${range} · 默认 ${def}`,
+  rangeMinMax: (min, max) => `范围 ${min}–${max}`,
+  rangeMin: min => `范围 ≥ ${min}`,
+  rangeMax: max => `范围 ≤ ${max}`,
+  finiteNumber: "有限数字",
+  defaultBlankSpec: value => `留空用默认 ${value}`,
+  defaultBool: value => `默认 ${value ? "开启" : "关闭"}`,
+  qHelp: (defaultsText, range) => `${range ? `${range} · ` : ""}留空用默认（${defaultsText}），其余标的按需填写。`,
+  qDefaultHint: value => value != null ? `留空默认 ${value}` : "无默认，留空不覆盖",
+  invalidInteger: (label, range) => `${label}须为整数（${range}）。`,
+  invalidNumber: (label, range) => `${label}须为有效数字（${range}）。`,
+  invalidQ: (symbol, range) => `${symbol} 的股息率 q 无效（${range}）。`,
+  settingsTiming: seconds => seconds ? `改动从下一轮取数开始生效（当前刷新间隔 ${seconds} 秒）。` : "改动从下一轮取数开始生效。",
   savingSettings: "正在保存…", savedSettings: "配置已保存。",
-  saveError: status => status ? `保存失败（HTTP ${status}）。` : "保存失败，无法连接后端。",
+  saveError: (status, detail) => {
+    if (!status) return "保存失败，无法连接后端。";
+    return detail ? `保存失败（HTTP ${status}：${detail}）。` : `保存失败（HTTP ${status}）。`;
+  },
   serverTime: "后端时间（UTC）", lastRun: "取数程序上次运行（UTC）",
+  lastFetch: "最后取数", roundDuration: "本轮耗时", refreshInterval: "刷新间隔",
+  seconds: value => `${number.format(value)} 秒`,
   marketOpen: "常规交易时段", open: "开市", closed: "休市",
   opend: "OpenD", reachable: "可连接", unreachable: "无法连接",
   lastSuccess: "上次成功（UTC）", consecutiveFailures: "连续失败次数",
+  session: "时段", spotSource: "现价来源",
+  fetching: "取数时段", fetchingYes: "取数中", fetchingNo: "未取数",
+  sessions: {
+    premarket: "盘前",
+    regular: "盘中",
+    extended: "盘后",
+    close_buffer: "盘后",
+    overnight: "夜盘",
+    closed: "休市"
+  },
+  spotSources: {
+    last_price: "最新价",
+    after_price: "盘后价",
+    pre_price: "盘前价",
+    overnight_price: "夜盘价"
+  },
+  sessionTableVersion: version => `时段表版本：${version}`,
+  staleWarning: (elapsed, limit, interval) =>
+    `⚠ 数据未更新：已超过 ${integer.format(Math.floor(elapsed))} 秒未收到新数据（阈值 ${integer.format(limit)} 秒 = 3 × 刷新间隔 ${integer.format(interval)} 秒）。`,
   loading: "正在读取快照…", loadError: "无法读取快照。请检查示例 JSON 和本地 HTTP 服务。",
   noData: "无数据", synthetic: "合成数据", futu_opend: "富途 / moomoo OpenD",
   delay: { unknown: "延迟未知", realtime: "实时", delayed: "延迟行情" },
@@ -61,6 +102,17 @@ const local = new Intl.DateTimeFormat("zh-CN", timeOptions);
 let snapshot;
 let coverageThreshold;
 let loadSequence = 0;
+let symbolIndex = [];
+let activeEntry = null;
+let healthState = {};
+let healthSequence = 0;
+let healthClockOffsetMs = 0;
+let currentConfig = null;
+let configLimits = null;
+let backendAvailable = false;
+let refreshTimer = null;
+let staleCheckTimer = null;
+let refreshInFlight = false;
 
 function element(tag, content, className) {
   const node = document.createElement(tag);
@@ -103,6 +155,73 @@ function formatTime(formatter, time) {
   return time == null ? copy.noData : formatter.format(new Date(time));
 }
 
+function parseUtcMs(value) {
+  if (typeof value !== "string" || !value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function formatSession(session) {
+  return typeof session === "string" && Object.hasOwn(copy.sessions, session) ? copy.sessions[session] : copy.noData;
+}
+
+function formatSpotSource(source) {
+  if (typeof source !== "string" || !source) return copy.noData;
+  return Object.hasOwn(copy.spotSources, source) ? copy.spotSources[source] : source;
+}
+
+function extractSessionTableVersion(health, symbol) {
+  const fromSymbol = symbol ? health?.symbols?.[symbol]?.session_table_version : null;
+  if (typeof fromSymbol === "string" && fromSymbol) return fromSymbol;
+  if (typeof health?.session_table_version === "string" && health.session_table_version) {
+    return health.session_table_version;
+  }
+  for (const record of Object.values(health?.symbols ?? {})) {
+    if (typeof record?.session_table_version === "string" && record.session_table_version) {
+      return record.session_table_version;
+    }
+  }
+  return copy.noData;
+}
+
+function getRefreshSeconds(config = currentConfig, health = healthState, limits = configLimits) {
+  const value = config?.refresh_seconds ?? health?.refresh_seconds ?? limits?.refresh_seconds?.default;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function getRoundSeconds(health = healthState) {
+  const value = health?.last_round_seconds ?? health?.elapsed_seconds;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function evaluateStale({ nowMs, refreshSeconds, health, snapshot: snap }) {
+  if (!(typeof refreshSeconds === "number" && Number.isFinite(refreshSeconds) && refreshSeconds > 0)) {
+    return { stale: false, elapsedSeconds: null, thresholdSeconds: null, intervalSeconds: null };
+  }
+  const thresholdSeconds = 3 * refreshSeconds;
+  const lastRunMs = parseUtcMs(health?.last_run_utc);
+  const sym = snap ? health?.symbols?.[snap.symbol] : null;
+  const dataMs = parseUtcMs(snap?.fetch_finished_utc ?? sym?.last_success_utc);
+  if (lastRunMs !== null) {
+    const runAge = (nowMs - lastRunMs) / 1000;
+    if (runAge > thresholdSeconds) {
+      return { stale: true, elapsedSeconds: runAge, thresholdSeconds, intervalSeconds: refreshSeconds };
+    }
+  }
+  const activelyFetching = sym?.fetching === true || (sym?.fetching == null && health?.market_open === true);
+  if (snap && snap.data_source !== "synthetic" && dataMs !== null && (activelyFetching || lastRunMs === null)) {
+    const dataAge = (nowMs - dataMs) / 1000;
+    if (dataAge > thresholdSeconds) {
+      return { stale: true, elapsedSeconds: dataAge, thresholdSeconds, intervalSeconds: refreshSeconds };
+    }
+  }
+  return { stale: false, elapsedSeconds: null, thresholdSeconds, intervalSeconds: refreshSeconds };
+}
+
+function currentNowMs() {
+  return Date.now() + healthClockOffsetMs;
+}
+
 function metadata(id, time) {
   const source = copy[snapshot.data_source] ?? copy.noData;
   const delay = copy.delay[snapshot.quote_delay] ?? copy.delay.unknown;
@@ -135,10 +254,19 @@ function levels(view) {
 }
 
 function renderSummary(view) {
-  const spotWhen = `${copy.spotTime} · ${copy.et} ${formatTime(eastern, snapshot.spot_time_utc)} · ${copy.local} ${formatTime(local, snapshot.spot_time_utc)}`;
-  const spotTile = metricTile(copy.spot, price(snapshot.spot), "", spotWhen);
-  const spotLabel = spotTile.querySelector("dt");
-  spotLabel.textContent += ` · ${copy.et} ${formatTime(eastern, snapshot.spot_time_utc)}`;
+  const symHealth = healthState?.symbols?.[snapshot.symbol] ?? {};
+  const sessionText = formatSession(symHealth.session);
+  const spotSourceText = formatSpotSource(symHealth.spot_source);
+  const spotWhen = `${copy.spotTime} · ${copy.et} ${formatTime(eastern, snapshot.spot_time_utc)} · ${copy.local} ${formatTime(local, snapshot.spot_time_utc)} · ${copy.session} ${sessionText} · ${copy.spotSource} ${spotSourceText}`;
+  const spotTile = element("div", undefined, "spot-tile");
+  spotTile.title = spotWhen;
+  const spotLabel = element("dt");
+  spotLabel.append(
+    document.createTextNode(`${copy.spot} · ${copy.et} ${formatTime(eastern, snapshot.spot_time_utc)} `),
+    element("span", sessionText, "session-badge"),
+    document.createTextNode(` · ${copy.spotSource} ${spotSourceText}`)
+  );
+  spotTile.append(spotLabel, element("dd", price(snapshot.spot)));
   const regimeColor = { positive: "pos", negative: "neg" }[view.regime];
   byId("metrics").replaceChildren(
     spotTile,
@@ -234,8 +362,10 @@ function renderBars(view, resetScroll) {
   }
 }
 
-function renderHeat() {
+function renderHeat(resetScroll = true) {
   const panel = byId("heat");
+  const previousScrollTop = panel.scrollTop;
+  const previousScrollLeft = panel.scrollLeft;
   const expirations = snapshot.expirations;
   const strikes = [...new Set(expirations.flatMap(expiry => expiry.strikes.map(row => row.K)))].sort((a, b) => b - a);
   const maps = expirations.map(expiry => new Map(expiry.strikes.map(row => [row.K, row.gex])));
@@ -290,8 +420,14 @@ function renderHeat() {
   const y = chartPosition(strikes, snapshot.spot, heatRow);
   line(plot, 0, y, width, y, "mark spot").setAttribute("pointer-events", "none");
   panel.replaceChildren(headings, plot);
-  panel.scrollLeft = 0;
-  centerPlot(panel, y);
+  if (resetScroll) {
+    panel.scrollLeft = 0;
+    centerPlot(panel, y);
+  } else {
+    panel.scrollTop = previousScrollTop;
+    panel.scrollLeft = previousScrollLeft;
+    byId("heat-labels")?.setAttribute("transform", `translate(${panel.scrollLeft} 0)`);
+  }
 }
 
 function renderQuality() {
@@ -318,17 +454,50 @@ function setOptions(id, entries) {
   byId(id).replaceChildren(...entries.map(([value, label]) => new Option(label, value)));
 }
 
-async function fetchJson(path) {
-  const response = await fetch(path);
+async function fetchJson(path, options) {
+  const response = await fetch(path, options);
   if (!response.ok) throw new Error(`HTTP ${response.status} ${path}`);
   return response.json();
 }
 
+function renderFreshness() {
+  const lastRun = healthState?.last_run_utc ?? null;
+  const roundSec = getRoundSeconds();
+  const intervalSec = getRefreshSeconds();
+  const freshness = byId("freshness-meta");
+  const lastRunEt = lastRun ? `${copy.et} ${formatTime(eastern, lastRun)}` : copy.noData;
+  const roundText = roundSec != null ? copy.seconds(roundSec) : copy.noData;
+  const intervalText = intervalSec != null ? copy.seconds(intervalSec) : copy.noData;
+  freshness.textContent = `${copy.lastFetch} ${lastRunEt} · ${copy.roundDuration} ${roundText} · ${copy.refreshInterval} ${intervalText}`;
+  freshness.title = lastRun
+    ? `${copy.lastRun} ${lastRun} · ${copy.local} ${formatTime(local, lastRun)}`
+    : copy.noData;
+
+  const warning = byId("stale-warning");
+  const status = evaluateStale({
+    nowMs: currentNowMs(),
+    refreshSeconds: intervalSec,
+    health: healthState,
+    snapshot
+  });
+  warning.hidden = !status.stale;
+  warning.textContent = status.stale
+    ? copy.staleWarning(status.elapsedSeconds, status.thresholdSeconds, status.intervalSeconds)
+    : "";
+
+  const versionNode = byId("session-table-version");
+  versionNode.textContent = copy.sessionTableVersion(extractSessionTableVersion(healthState, snapshot?.symbol));
+}
+
 function renderHealth(health, symbols = Object.keys(health.symbols ?? {})) {
   const state = (value, on, off) => value === true ? on : value === false ? off : copy.noData;
+  const roundSec = getRoundSeconds(health);
+  const intervalSec = getRefreshSeconds(currentConfig, health, configLimits);
   byId("server-time").textContent = `${copy.serverTime} · ${health.server_time_utc ?? copy.noData}`;
   const fields = [
     [copy.lastRun, health.last_run_utc ?? copy.noData],
+    [copy.roundDuration, roundSec != null ? copy.seconds(roundSec) : copy.noData],
+    [copy.refreshInterval, intervalSec != null ? copy.seconds(intervalSec) : copy.noData],
     [copy.marketOpen, state(health.market_open, copy.open, copy.closed)],
     [copy.opend, state(health.opend_reachable, copy.reachable, copy.unreachable)]
   ];
@@ -336,110 +505,368 @@ function renderHealth(health, symbols = Object.keys(health.symbols ?? {})) {
   byId("symbol-health").replaceChildren(...symbols.map(symbol => {
     const record = health.symbols?.[symbol] ?? {};
     const failures = record.consecutive_failures == null ? copy.noData : integer.format(record.consecutive_failures);
-    return element("li", `${symbol} · ${copy.lastSuccess} ${record.last_success_utc ?? copy.noData} · ${copy.consecutiveFailures} ${failures}`);
+    return element(
+      "li",
+      `${symbol} · ${copy.session} ${formatSession(record.session)} · ${copy.fetching} ${state(record.fetching, copy.fetchingYes, copy.fetchingNo)} · ${copy.spotSource} ${formatSpotSource(record.spot_source)} · ${copy.lastSuccess} ${record.last_success_utc ?? copy.noData} · ${copy.consecutiveFailures} ${failures}`
+    );
   }));
+  renderFreshness();
+  if (snapshot && !byId("dashboard").hidden) renderSummary(currentView());
+}
+
+async function refreshHealthState({ stopOnError = false } = {}) {
+  const sequence = ++healthSequence;
+  try {
+    const latest = await fetchJson("/api/health", { cache: "no-store" });
+    if (sequence !== healthSequence) return true;
+    healthState = latest;
+    const serverMs = parseUtcMs(latest.server_time_utc);
+    if (serverMs !== null) healthClockOffsetMs = serverMs - Date.now();
+    renderHealth(healthState, currentConfig?.symbols);
+    return true;
+  } catch {
+    if (sequence !== healthSequence) return false;
+    if (stopOnError) {
+      backendAvailable = false;
+      byId("settings-status").textContent = copy.backendUnavailable;
+    }
+    renderHealth(healthState, currentConfig?.symbols);
+    return false;
+  }
+}
+
+function clearRefreshTimer() {
+  if (refreshTimer !== null) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+}
+
+function clearStaleCheckTimer() {
+  if (staleCheckTimer !== null) {
+    clearInterval(staleCheckTimer);
+    staleCheckTimer = null;
+  }
+}
+
+function startStaleCheckTimer() {
+  clearStaleCheckTimer();
+  if (document.hidden || document.visibilityState === "hidden") return;
+  staleCheckTimer = setInterval(() => {
+    if (!document.hidden) renderFreshness();
+  }, 5000);
+}
+
+function scheduleRefresh() {
+  clearRefreshTimer();
+  if (document.hidden || document.visibilityState === "hidden") return;
+  const seconds = getRefreshSeconds();
+  if (!seconds) return;
+  if (!backendAvailable && (!snapshot || snapshot.data_source === "synthetic")) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    void runAutoRefresh();
+  }, seconds * 1000);
+}
+
+async function runAutoRefresh() {
+  if (refreshInFlight || document.hidden || document.visibilityState === "hidden") return;
+  refreshInFlight = true;
+  try {
+    const tasks = [];
+    if (activeEntry && (backendAvailable || snapshot?.data_source !== "synthetic")) {
+      tasks.push(showSymbol(activeEntry, { background: true }));
+    }
+    if (backendAvailable) {
+      tasks.push(refreshHealthState({ stopOnError: true }));
+    }
+    await Promise.all(tasks);
+  } finally {
+    refreshInFlight = false;
+    renderFreshness();
+    scheduleRefresh();
+  }
+}
+
+function formatRangeText(spec) {
+  if (!spec) return copy.finiteNumber;
+  if (spec.min != null && spec.max != null) return copy.rangeMinMax(spec.min, spec.max);
+  if (spec.min != null) return copy.rangeMin(spec.min);
+  if (spec.max != null) return copy.rangeMax(spec.max);
+  return copy.finiteNumber;
+}
+
+function parseSymbolList(text) {
+  return text.trim().split(/[,，\s]+/).filter(Boolean);
+}
+
+function inRange(value, spec) {
+  if (!Number.isFinite(value)) return false;
+  if (spec?.min != null && value < spec.min) return false;
+  if (spec?.max != null && value > spec.max) return false;
+  return true;
+}
+
+async function reloadSymbolIndex() {
+  try {
+    const index = await fetchJson("data/index.json", { cache: "no-store" });
+    if (!Array.isArray(index) || !index.length) return;
+    symbolIndex = index;
+    const selected = byId("symbol").value;
+    setOptions("symbol", index.map(entry => [entry.symbol, entry.symbol.split(".").at(-1)]));
+    byId("symbol").disabled = false;
+    const match = index.find(entry => entry.symbol === selected) ?? index[0];
+    byId("symbol").value = match.symbol;
+    if (!activeEntry || activeEntry.symbol !== match.symbol) {
+      await showSymbol(match);
+    } else {
+      activeEntry = match;
+    }
+  } catch (error) {
+    console.warn(error);
+  }
 }
 
 async function startSettings() {
   const form = byId("settings-form");
   const status = byId("settings-status");
-  const symbols = byId("settings-symbols");
-  const expiries = byId("max-expiries");
+  const symbolsInput = byId("settings-symbols");
   const save = byId("save-settings");
-  let health = {};
-  let healthSequence = 0;
-  let current;
-  let limits;
-  const refreshHealth = () => renderHealth(health, current?.symbols);
-  const loadHealth = async () => {
-    const sequence = ++healthSequence;
-    const latest = await fetchJson("/api/health").catch(() => ({}));
-    if (sequence !== healthSequence) return;
-    health = latest;
-    refreshHealth();
-  };
+  const numericFields = [
+    { key: "max_expiries", id: "max-expiries", label: copy.maxExpiries, integer: true },
+    { key: "refresh_seconds", id: "refresh-seconds", label: copy.refreshSeconds, integer: true },
+    { key: "close_buffer_minutes", id: "close-buffer-minutes", label: copy.closeBufferMinutes, integer: true },
+    { key: "aggregate_first_n", id: "aggregate-first-n", label: copy.aggregateFirstN, integer: true },
+    { key: "history_every_minutes", id: "history-every-minutes", label: copy.historyEveryMinutes, integer: true },
+    { key: "history_retention_days", id: "history-retention-days", label: copy.historyRetentionDays, integer: true },
+    { key: "history_min_free_gb", id: "history-min-free-gb", label: copy.historyMinFreeGb, integer: false }
+  ];
+  const toggleFields = [
+    { key: "fetch_premarket", id: "fetch-premarket" },
+    { key: "fetch_overnight", id: "fetch-overnight" }
+  ];
+  const rInput = byId("param-r");
+  const qList = byId("param-q-list");
+  let qDraft = {};
+
   status.textContent = copy.settingsLoading;
-  void loadHealth();
   try {
-    const response = await fetch("/api/config");
-    if (!response.ok) {
-      status.textContent = response.status === 500 ? copy.configLoadError : copy.backendUnavailable;
+    const [configResponse] = await Promise.all([
+      fetch("/api/config", { cache: "no-store" }),
+      refreshHealthState()
+    ]);
+    if (!configResponse.ok) {
+      backendAvailable = false;
+      status.textContent = configResponse.status === 500 ? copy.configLoadError : copy.backendUnavailable;
       return;
     }
-    ({ config: current, limits } = await response.json());
-    if (!Array.isArray(current?.symbols) || !limits?.symbols || !limits?.max_expiries) {
+    const payload = await configResponse.json();
+    if (!Array.isArray(payload?.config?.symbols) || !payload?.limits?.symbols || !payload?.limits?.max_expiries) {
       throw new Error("Unexpected configuration response");
     }
+    currentConfig = payload.config;
+    configLimits = payload.limits;
+    backendAvailable = true;
   } catch {
+    backendAvailable = false;
     status.textContent = copy.backendUnavailable;
     return;
   }
-  const { min_items: minItems, max_items: maxItems, pattern } = limits.symbols;
-  const minExpiries = limits.max_expiries.min;
+
+  const limits = configLimits;
+  const { min_items: minItems, max_items: maxItems, pattern, default: defaultSymbols } = limits.symbols;
   const symbolPattern = new RegExp(`^(?:${pattern})$`);
-  const help = copy.symbolsHelp(minItems, maxItems);
-  const fill = config => {
-    symbols.value = config.symbols.join(", ");
-    expiries.value = config.max_expiries;
+  const qKeyPattern = new RegExp(`^(?:${limits.q?.key_pattern ?? pattern})$`);
+  const symbolsHelp = copy.symbolsHelp(minItems, maxItems, (defaultSymbols ?? ["US.SPY", "US.QQQ"]).join(", "));
+  byId("hint-symbols").textContent = symbolsHelp;
+
+  for (const field of numericFields) {
+    const spec = limits[field.key] ?? {};
+    const input = byId(field.id);
+    if (spec.min != null) input.min = spec.min;
+    if (spec.max != null) input.max = spec.max;
+    byId(`hint-${field.key}`).textContent = copy.rangeAndDefault(formatRangeText(spec), spec.default ?? copy.noData);
+  }
+  for (const field of toggleFields) {
+    const spec = limits[field.key] ?? {};
+    byId(`hint-${field.key}`).textContent = copy.defaultBool(Boolean(spec.default));
+  }
+  const rSpec = limits.r ?? {};
+  if (rSpec.min != null) rInput.min = rSpec.min;
+  if (rSpec.max != null) rInput.max = rSpec.max;
+  byId("hint-r").textContent = `${formatRangeText(rSpec)} · ${copy.defaultBlankSpec(rSpec.spec_default ?? copy.noData)}`;
+  const qSpec = limits.q ?? {};
+  const qDefaultsText = Object.entries(qSpec.spec_defaults ?? {})
+    .map(([sym, value]) => `${sym} ${value}`).join("、") || copy.noData;
+  const qRangeText = qSpec.min != null || qSpec.max != null ? formatRangeText(qSpec) : "";
+  byId("hint-q").textContent = copy.qHelp(qDefaultsText, qRangeText);
+
+  const renderQInputs = () => {
+    const validSymbols = parseSymbolList(symbolsInput.value).filter(sym => symbolPattern.test(sym));
+    const ordered = [...new Set([...validSymbols, ...Object.keys(qDraft)])];
+    const specDefaults = qSpec.spec_defaults ?? {};
+    qList.replaceChildren(...ordered.map(sym => {
+      const label = element("label");
+      const title = element("span", sym);
+      const input = element("input");
+      input.type = "number";
+      input.step = "any";
+      input.dataset.qSymbol = sym;
+      if (qSpec.min != null) input.min = qSpec.min;
+      if (qSpec.max != null) input.max = qSpec.max;
+      input.value = qDraft[sym] ?? "";
+      input.addEventListener("input", () => {
+        qDraft[sym] = input.value;
+      });
+      const hint = element("small", copy.qDefaultHint(specDefaults[sym]), "field-hint");
+      label.append(title, input, hint);
+      return label;
+    }));
   };
-  fill(current);
-  refreshHealth();
-  expiries.min = minExpiries;
-  byId("symbols-help").textContent = help;
+
+  const updateTimingText = () => {
+    byId("settings-timing").textContent = copy.settingsTiming(getRefreshSeconds());
+  };
+
+  const fill = config => {
+    symbolsInput.value = (config.symbols ?? defaultSymbols ?? []).join(", ");
+    for (const field of numericFields) {
+      const value = config[field.key] ?? limits[field.key]?.default;
+      byId(field.id).value = value ?? "";
+    }
+    for (const field of toggleFields) {
+      const value = config[field.key] ?? limits[field.key]?.default;
+      byId(field.id).checked = Boolean(value);
+    }
+    const rValue = config.r;
+    rInput.value = rValue == null ? "" : String(rValue);
+    qDraft = {};
+    for (const [sym, value] of Object.entries(config.q ?? {})) {
+      if (value != null) qDraft[sym] = String(value);
+    }
+    renderQInputs();
+    updateTimingText();
+  };
+
+  fill(currentConfig);
+  renderHealth(healthState, currentConfig.symbols);
+  symbolsInput.addEventListener("input", renderQInputs);
   form.hidden = false;
   status.textContent = "";
+  scheduleRefresh();
+
+  const setFormDisabled = disabled => {
+    for (const control of form.querySelectorAll("input, button")) control.disabled = disabled;
+  };
+
   form.addEventListener("submit", async event => {
     event.preventDefault();
-    const list = symbols.value.trim().split(/[,，\s]+/).filter(Boolean);
+    const list = parseSymbolList(symbolsInput.value);
     if (list.length < minItems || list.length > maxItems || new Set(list).size !== list.length ||
         !list.every(symbol => symbolPattern.test(symbol))) {
-      status.textContent = help;
-      symbols.focus();
+      status.textContent = symbolsHelp;
+      symbolsInput.focus();
       return;
     }
-    const count = expiries.valueAsNumber;
-    if (!Number.isInteger(count) || count < minExpiries) {
-      status.textContent = copy.invalidExpiries(minExpiries);
-      expiries.focus();
-      return;
+
+    const next = { ...currentConfig, symbols: list };
+    for (const field of numericFields) {
+      const input = byId(field.id);
+      const spec = limits[field.key] ?? {};
+      const value = input.valueAsNumber;
+      const valid = (field.integer ? Number.isInteger(value) : Number.isFinite(value)) && inRange(value, spec);
+      if (!valid) {
+        const range = formatRangeText(spec);
+        status.textContent = field.integer ? copy.invalidInteger(field.label, range) : copy.invalidNumber(field.label, range);
+        input.focus();
+        return;
+      }
+      next[field.key] = value;
     }
-    for (const input of [symbols, expiries, save]) input.disabled = true;
+    for (const field of toggleFields) {
+      next[field.key] = byId(field.id).checked;
+    }
+    const rRaw = rInput.value.trim();
+    if (rRaw === "") {
+      next.r = null;
+    } else {
+      const rNum = Number(rRaw);
+      if (!inRange(rNum, rSpec)) {
+        status.textContent = copy.invalidNumber(copy.paramR, formatRangeText(rSpec));
+        rInput.focus();
+        return;
+      }
+      next.r = rNum;
+    }
+
+    const nextQ = {};
+    for (const input of qList.querySelectorAll("input[data-q-symbol]")) {
+      const sym = input.dataset.qSymbol;
+      const raw = input.value.trim();
+      if (raw === "") continue;
+      const qNum = Number(raw);
+      if (!qKeyPattern.test(sym) || !inRange(qNum, qSpec)) {
+        status.textContent = copy.invalidQ(sym, formatRangeText(qSpec));
+        input.focus();
+        return;
+      }
+      nextQ[sym] = qNum;
+    }
+    next.q = nextQ;
+
+    setFormDisabled(true);
     status.textContent = copy.savingSettings;
     try {
       const response = await fetch("/api/config", {
         method: "PUT",
         headers: { "Content-Type": "application/json", "X-GEX-Request": "1" },
-        body: JSON.stringify({ ...current, symbols: list, max_expiries: count })
+        body: JSON.stringify(next)
       });
       if (response.ok) {
-        current = await response.json();
-        fill(current);
-        refreshHealth();
-        void loadHealth();
+        backendAvailable = true;
+        currentConfig = await response.json();
+        fill(currentConfig);
+        renderHealth(healthState, currentConfig.symbols);
+        void refreshHealthState();
+        void reloadSymbolIndex();
+        scheduleRefresh();
         status.textContent = copy.savedSettings;
       } else {
-        status.textContent = copy.saveError(response.status);
+        let detail = "";
+        try {
+          const body = await response.json();
+          if (typeof body?.error === "string") detail = body.error;
+        } catch {
+          // Ignore non-JSON error body.
+        }
+        status.textContent = copy.saveError(response.status, detail);
       }
     } catch {
       status.textContent = copy.saveError();
     } finally {
-      for (const input of [symbols, expiries, save]) input.disabled = false;
+      setFormDisabled(false);
+      save.disabled = false;
     }
   });
 }
 
-async function showSymbol(entry) {
+async function showSymbol(entry, { background = false } = {}) {
+  if (!entry) return;
+  activeEntry = entry;
   const sequence = ++loadSequence;
-  byId("view").disabled = true;
-  byId("dashboard").hidden = true;
-  byId("snapshot-meta").textContent = "";
-  byId("status").textContent = copy.loading;
+  if (!background) {
+    byId("view").disabled = true;
+    byId("dashboard").hidden = true;
+    byId("snapshot-meta").textContent = "";
+    byId("status").textContent = copy.loading;
+  }
   try {
-    const result = await fetchJson(`data/${encodeURIComponent(entry.file)}`);
+    const result = await fetchJson(`data/${encodeURIComponent(entry.file)}`, { cache: "no-store" });
     if (sequence !== loadSequence) return;
     if (result.schema !== "gex_result_v1" || result.symbol !== entry.symbol) {
       throw new Error("Unexpected result schema or symbol");
     }
+    const previousView = background ? byId("view").value : "";
     snapshot = result;
     coverageThreshold = result.params.coverage_warn ?? entry.coverage_warn;
     byId("sample-banner").hidden = result.data_source !== "synthetic";
@@ -447,6 +874,9 @@ async function showSymbol(entry) {
       ["", copy.aggregate(result.aggregate.expiries.length)],
       ...result.expirations.map(date => [date.expiry, copy.expiry(date)])
     ]);
+    if (background && previousView && result.expirations.some(date => date.expiry === previousView)) {
+      byId("view").value = previousView;
+    }
     byId("view").disabled = false;
     const meta = metadata("snapshot-meta", result.fetch_finished_utc);
     meta.title += ` · ${copy.fetchWindow} ${formatTime(local, result.fetch_started_utc)} – ${formatTime(local, result.fetch_finished_utc)}`;
@@ -455,14 +885,17 @@ async function showSymbol(entry) {
     }
     byId("status").textContent = "";
     byId("dashboard").hidden = false;
-    renderView(true);
-    renderHeat();
+    renderView(!background);
+    renderHeat(!background);
     renderQuality();
+    renderFreshness();
   } catch (error) {
     if (sequence !== loadSequence) return;
-    byId("dashboard").hidden = true;
-    byId("view").disabled = true;
-    byId("status").textContent = copy.loadError;
+    if (!background) {
+      byId("dashboard").hidden = true;
+      byId("view").disabled = true;
+      byId("status").textContent = copy.loadError;
+    }
     console.error(error);
   }
 }
@@ -516,19 +949,46 @@ async function start() {
     if (!byId("dashboard").hidden) renderBars(currentView(), false);
   });
   byId("status").textContent = copy.loading;
+  renderFreshness();
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden || document.visibilityState === "hidden") {
+      clearRefreshTimer();
+      clearStaleCheckTimer();
+    } else {
+      startStaleCheckTimer();
+      clearRefreshTimer();
+      void runAutoRefresh();
+    }
+  });
+  startStaleCheckTimer();
   try {
-    const index = await fetchJson("data/index.json");
+    const index = await fetchJson("data/index.json", { cache: "no-store" });
     if (!index.length) throw new Error("No results in sample index");
+    symbolIndex = index;
     setOptions("symbol", index.map(entry => [entry.symbol, entry.symbol.split(".").at(-1)]));
     byId("symbol").disabled = false;
     byId("symbol").addEventListener("change", event => {
-      void showSymbol(index.find(entry => entry.symbol === event.target.value));
+      void showSymbol(symbolIndex.find(entry => entry.symbol === event.target.value));
     });
     await showSymbol(index[0]);
+    scheduleRefresh();
   } catch (error) {
     byId("status").textContent = copy.loadError;
     console.error(error);
   }
 }
 
-void start();
+if (typeof document !== "undefined") void start();
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    copy,
+    formatSession,
+    formatSpotSource,
+    extractSessionTableVersion,
+    evaluateStale,
+    getRefreshSeconds,
+    getRoundSeconds,
+    formatRangeText,
+    parseSymbolList
+  };
+}

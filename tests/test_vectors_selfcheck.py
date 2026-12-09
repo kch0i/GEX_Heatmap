@@ -1,6 +1,8 @@
 """Self-checks for the test data itself (no calculation core involved)."""
 from __future__ import annotations
 
+import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -43,4 +45,16 @@ def test_regeneration_is_identical(tmp_path: Path):
     committed = sorted(p.relative_to(TESTS) for p in list(VECTORS.glob("*.json")) + list(FIXTURES.rglob("*.json")))
     assert produced == committed
     for rel in produced:
-        assert (tmp_path / rel).read_bytes() == (TESTS / rel).read_bytes(), str(rel)
+        new, old = (json.loads((root / rel).read_text(encoding="utf-8")) for root in (tmp_path, TESTS))
+        # Last-bit float differences appear across numpy/scipy builds and CPUs (seen on CI 3.11 runners).
+        assert _close(new, old), str(rel)
+
+
+def _close(a, b) -> bool:
+    if isinstance(a, float) or isinstance(b, float):
+        return isinstance(a, (int, float)) and isinstance(b, (int, float)) and math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-300)
+    if isinstance(a, dict):
+        return isinstance(b, dict) and a.keys() == b.keys() and all(_close(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return isinstance(b, list) and len(a) == len(b) and all(map(_close, a, b))
+    return a == b

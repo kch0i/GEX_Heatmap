@@ -11,7 +11,7 @@ from gex_heatmap import _storage, server
 
 ORIGIN = "https://gex.example.test"
 HEADERS = {"Content-Type": "application/json", "X-GEX-Request": "1", "Origin": ORIGIN}
-EDIT = {"symbols": ["US.IWM"], "max_expiries": 3}
+EDIT = {"symbols": ["US.SPY"], "max_expiries": 3}
 
 
 @pytest.fixture
@@ -43,10 +43,11 @@ def test_loopback_config_and_health(api):
     status, headers, body = request(api, "GET", "/api/config")
     assert status == 200
     assert headers["Cache-Control"] == "no-store"
-    assert body["config"] == {
+    assert body["config"] == _storage.DEFAULT_CONFIG | {
         "symbols": ["US.SPY", "US.QQQ"], "max_expiries": 10, "history_every_minutes": 15,
         "history_retention_days": 7, "history_min_free_gb": 2,
     }
+    assert body["limits"] == _storage.CONFIG_SCHEMA
     assert body["limits"]["symbols"]["max_items"] == 5
     assert body["limits"]["max_expiries"] == {"type": "integer", "min": 1, "max": 20, "default": 10}
     expected_keys = {
@@ -54,20 +55,7 @@ def test_loopback_config_and_health(api):
         "fetch_premarket", "fetch_overnight", "r", "q", "aggregate_first_n",
         "history_every_minutes", "history_retention_days", "history_min_free_gb",
     }
-    assert expected_keys.issubset(body["limits"])
-    assert body["limits"]["refresh_seconds"] == {"type": "integer", "min": 15, "max": 300, "default": 30}
-    assert body["limits"]["close_buffer_minutes"] == {"type": "integer", "min": 0, "max": 15, "default": 5}
-    assert body["limits"]["fetch_premarket"] == {"type": "boolean", "default": False}
-    assert body["limits"]["fetch_overnight"] == {"type": "boolean", "default": False}
-    assert body["limits"]["r"]["nullable"] is True
-    assert body["limits"]["r"]["default"] is None
-    assert body["limits"]["r"]["spec_default"] == 0.04
-    assert body["limits"]["q"]["default"] == {}
-    assert body["limits"]["q"]["spec_defaults"]["US.SPY"] == 0.012
-    assert body["limits"]["aggregate_first_n"]["default"] == 5
-    assert body["limits"]["history_every_minutes"] == {"type": "integer", "min": 1, "max": 60, "default": 5}
-    assert body["limits"]["history_retention_days"] == {"type": "integer", "min": 1, "max": 365, "default": 30}
-    assert body["limits"]["history_min_free_gb"] == {"type": "number", "min": 0.5, "max": 100, "default": 2}
+    assert expected_keys == set(body["limits"])
 
     status, _, body = request(api, "GET", "/api/health")
     assert status == 200
@@ -76,12 +64,13 @@ def test_loopback_config_and_health(api):
     assert body == {"available": False}
 
     health = {
-        "last_run_utc": "2026-12-08T20:00:00Z", "market_open": False, "opend_reachable": None,
-        "refresh_seconds": 30, "last_round_seconds": 2.5,
+        "last_run_utc": "2026-12-08T20:00:00Z", "last_publish_utc": "2026-12-08T19:59:30Z",
+        "market_open": False, "opend_reachable": None,
+        "refresh_seconds": 15, "effective_refresh_seconds": 34, "last_round_seconds": 2.5,
         "symbols": {
             "US.SPY": {
-                "last_success_utc": None, "consecutive_failures": 0,
-                "session": "extended", "fetching": True,
+                "last_success_utc": "2026-12-08T19:59:30Z", "consecutive_failures": 0,
+                "session": "close_buffer", "fetching": True,
                 "spot_source": "after_price", "session_table_version": "2026-12-09",
             }
         },
@@ -135,7 +124,7 @@ def test_other_write_methods_are_rejected(api, method, route):
 @pytest.mark.parametrize("body", [
     b"{", b'{"symbols":["US.IWM"]}', b'{"symbols":["IWM"],"max_expiries":3}',
     b'{"symbols":["US.IWM"],"max_expiries":true}', b'{"symbols":["US.IWM"],"max_expiries":0}',
-    b'{"symbols":["US.IWM"],"max_expiries":3,"unknown":1}',
+    b'{"symbols":["US.IWM"],"max_expiries":3,"unknown":1}', b'{"symbols":["US.IWM"],"max_expiries":3}',
 ])
 def test_invalid_configuration_leaves_existing_file(api, body):
     before = api.config_path.read_bytes()
@@ -197,7 +186,7 @@ def test_config_limit_and_atomic_save_updates_history(api, monkeypatch):
     status, _, saved = request(api, "PUT", "/api/config", headers=headers, body=padded)
     assert status == 200
     assert not api.config_lock.locked()
-    assert saved == json.loads(path.read_bytes()) == updated
+    assert saved == json.loads(path.read_bytes()) == _storage.DEFAULT_CONFIG | updated
     assert S_IMODE(path.stat().st_mode) == 0o644
     assert list(path.parent.iterdir()) == [path]
 
@@ -205,12 +194,12 @@ def test_config_limit_and_atomic_save_updates_history(api, monkeypatch):
 def test_put_omitting_history_keeps_existing_values(api):
     status, _, saved = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(EDIT).encode())
     assert status == 200
-    assert saved == EDIT | {
+    assert saved == _storage.DEFAULT_CONFIG | EDIT | {
         "history_every_minutes": 15, "history_retention_days": 7, "history_min_free_gb": 2,
     }
 
 
-def test_put_new_config_keys_success_and_failure(api, monkeypatch):
+def test_put_new_config_keys_success_and_failure(api):
     full_config = {
         "symbols": ["US.SPY", "US.IWM"],
         "max_expiries": 12,
@@ -226,25 +215,21 @@ def test_put_new_config_keys_success_and_failure(api, monkeypatch):
         "history_min_free_gb": 4.5,
     }
 
-    def fake_validate(config):
-        if config.get("refresh_seconds", 30) < 15:
-            raise ValueError("refresh_seconds must be between 15 and 300")
-        return dict(config)
-
-    monkeypatch.setattr(server, "validate_config", fake_validate)
-    monkeypatch.setattr(server, "load_config", lambda target: fake_validate(json.loads(target.read_text(encoding="utf-8"))))
-
     status, _, saved = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(full_config).encode())
     assert status == 200
     assert saved == full_config
     assert json.loads(api.config_path.read_text(encoding="utf-8")) == full_config
 
     before = api.config_path.read_bytes()
-    bad_config = full_config | {"refresh_seconds": 5}
-    status, _, error = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(bad_config).encode())
-    assert status == 400
-    assert "refresh_seconds" in error["error"]
-    assert api.config_path.read_bytes() == before
+    for bad_override, expected_term in (
+        ({"refresh_seconds": 14}, "refresh_seconds"),
+        ({"symbols": ["US.IWM"], "q": {}}, "US.IWM"),
+    ):
+        bad_config = full_config | bad_override
+        status, _, error = request(api, "PUT", "/api/config", headers=HEADERS, body=json.dumps(bad_config).encode())
+        assert status == 400
+        assert expected_term in error["error"]
+        assert api.config_path.read_bytes() == before
 
 
 def test_write_error_returns_500_and_keeps_config(api, monkeypatch):

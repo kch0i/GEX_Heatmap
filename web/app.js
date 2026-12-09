@@ -14,6 +14,7 @@ const copy = {
   historyMinFreeGb: "历史最低剩余磁盘（GB）",
   saveSettings: "保存配置",
   settingsLoading: "正在读取配置…", backendUnavailable: "后端不可用", configLoadError: "无法读取配置",
+  reconnectBackend: "重新连接后端", reconnectingBackend: "正在重新连接后端…",
   symbolsHelp: (min, max, def) => `范围 ${min}–${max} 个不重复美股标的（如 US.SPY），逗号或空格分隔 · 默认 ${def}`,
   rangeAndDefault: (range, def) => `${range} · 默认 ${def}`,
   rangeMinMax: (min, max) => `范围 ${min}–${max}`,
@@ -22,25 +23,37 @@ const copy = {
   finiteNumber: "有限数字",
   defaultBlankSpec: value => `留空用默认 ${value}`,
   defaultBool: value => `默认 ${value ? "开启" : "关闭"}`,
-  qHelp: (defaultsText, range) => `${range ? `${range} · ` : ""}留空用默认（${defaultsText}），其余标的按需填写。`,
-  qDefaultHint: value => value != null ? `留空默认 ${value}` : "无默认，留空不覆盖",
+  qHelp: (defaultsText, range) => `${range ? `${range} · ` : ""}有默认值的标的（${defaultsText}）可留空；其他启用的标的必须填写股息率 q。`,
+  qDefaultHint: value => `留空默认 ${value}`,
+  qRequiredHint: "必填（无默认股息率）",
+  qOptionalUnused: "未在取数标的列表中，留空将移除",
   invalidInteger: (label, range) => `${label}须为整数（${range}）。`,
   invalidNumber: (label, range) => `${label}须为有效数字（${range}）。`,
   invalidQ: (symbol, range) => `${symbol} 的股息率 q 无效（${range}）。`,
-  settingsTiming: seconds => seconds ? `改动从下一轮取数开始生效（当前刷新间隔 ${seconds} 秒）。` : "改动从下一轮取数开始生效。",
+  missingQ: symbol => `${symbol} 没有默认股息率，请在 q 中填写数值。`,
+  settingsTiming: (configured, effective) => {
+    if (effective && configured && effective !== configured) {
+      return `改动从下一轮取数开始生效（配置间隔 ${configured} 秒，限频后实际间隔 ${effective} 秒）。`;
+    }
+    const seconds = effective ?? configured;
+    return seconds ? `改动从下一轮取数开始生效（当前刷新间隔 ${seconds} 秒）。` : "改动从下一轮取数开始生效。";
+  },
   savingSettings: "正在保存…", savedSettings: "配置已保存。",
   saveError: (status, detail) => {
     if (!status) return "保存失败，无法连接后端。";
     return detail ? `保存失败（HTTP ${status}：${detail}）。` : `保存失败（HTTP ${status}）。`;
   },
-  serverTime: "后端时间（UTC）", lastRun: "取数程序上次运行（UTC）",
-  lastFetch: "最后取数", roundDuration: "本轮耗时", refreshInterval: "刷新间隔",
+  serverTime: "后端时间（UTC）", lastRun: "取数程序上次运行（UTC）", lastPublish: "上次成功发布（UTC）",
+  lastFetch: "最后取数", roundDuration: "本轮耗时",
+  refreshInterval: "刷新间隔", configuredInterval: "配置刷新间隔", effectiveInterval: "实际刷新间隔",
+  intervalEffectiveAdjusted: (configured, effective) => `${configured} 秒（实际 ${effective} 秒，限频调整）`,
+  intervalWithEffective: (configured, effective) => `${configured} 秒（实际 ${effective} 秒）`,
   seconds: value => `${number.format(value)} 秒`,
   marketOpen: "常规交易时段", open: "开市", closed: "休市",
   opend: "OpenD", reachable: "可连接", unreachable: "无法连接",
   lastSuccess: "上次成功（UTC）", consecutiveFailures: "连续失败次数",
   session: "时段", spotSource: "现价来源",
-  fetching: "取数时段", fetchingYes: "取数中", fetchingNo: "未取数",
+  fetching: "取数时段", fetchingYes: "允许取数", fetchingNo: "未启用取数",
   sessions: {
     premarket: "盘前",
     regular: "盘中",
@@ -56,8 +69,9 @@ const copy = {
     overnight_price: "夜盘价"
   },
   sessionTableVersion: version => `时段表版本：${version}`,
-  staleWarning: (elapsed, limit, interval) =>
-    `⚠ 数据未更新：已超过 ${integer.format(Math.floor(elapsed))} 秒未收到新数据（阈值 ${integer.format(limit)} 秒 = 3 × 刷新间隔 ${integer.format(interval)} 秒）。`,
+  staleBasis: { effective: "实际间隔", configured: "配置间隔" },
+  staleWarning: (elapsed, limit, interval, basis) =>
+    `⚠ 数据未更新：已超过 ${integer.format(Math.floor(elapsed))} 秒未收到新数据（阈值 ${integer.format(limit)} 秒 = 3 × ${basis} ${integer.format(interval)} 秒）。`,
   loading: "正在读取快照…", loadError: "无法读取快照。请检查示例 JSON 和本地 HTTP 服务。",
   noData: "无数据", synthetic: "合成数据", futu_opend: "富途 / moomoo OpenD",
   delay: { unknown: "延迟未知", realtime: "实时", delayed: "延迟行情" },
@@ -99,6 +113,7 @@ const integer = new Intl.NumberFormat("zh-CN");
 const timeOptions = { dateStyle: "short", timeStyle: "medium" };
 const eastern = new Intl.DateTimeFormat("zh-CN", { ...timeOptions, timeZone: "America/New_York" });
 const local = new Intl.DateTimeFormat("zh-CN", timeOptions);
+const REQUEST_TIMEOUT_MS = 8000;
 let snapshot;
 let coverageThreshold;
 let loadSequence = 0;
@@ -112,7 +127,12 @@ let configLimits = null;
 let backendAvailable = false;
 let refreshTimer = null;
 let staleCheckTimer = null;
-let refreshInFlight = false;
+let dataRefreshInFlight = false;
+let healthRefreshInFlight = false;
+let settingsBound = false;
+let fillSettingsForm = null;
+let updateSettingsTiming = null;
+let activeRenderQInputs = () => {};
 
 function element(tag, content, className) {
   const node = document.createElement(tag);
@@ -184,9 +204,40 @@ function extractSessionTableVersion(health, symbol) {
   return copy.noData;
 }
 
-function getRefreshSeconds(config = currentConfig, health = healthState, limits = configLimits) {
+function getConfiguredRefreshSeconds(config = currentConfig, health = healthState, limits = configLimits) {
   const value = config?.refresh_seconds ?? health?.refresh_seconds ?? limits?.refresh_seconds?.default;
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function getEffectiveRefreshSeconds(health = healthState) {
+  const value = health?.effective_refresh_seconds;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function getStaleBasis(config = currentConfig, health = healthState, limits = configLimits) {
+  const configured = getConfiguredRefreshSeconds(config, health, limits);
+  const effective = getEffectiveRefreshSeconds(health);
+  if (effective !== null) {
+    return {
+      intervalSeconds: configured !== null ? Math.max(effective, configured) : effective,
+      basis: "effective",
+      configuredSeconds: configured,
+      effectiveSeconds: effective
+    };
+  }
+  if (configured !== null) {
+    return {
+      intervalSeconds: configured,
+      basis: "configured",
+      configuredSeconds: configured,
+      effectiveSeconds: null
+    };
+  }
+  return { intervalSeconds: null, basis: null, configuredSeconds: null, effectiveSeconds: null };
+}
+
+function getRefreshSeconds(config = currentConfig, health = healthState, limits = configLimits) {
+  return getStaleBasis(config, health, limits).intervalSeconds;
 }
 
 function getRoundSeconds(health = healthState) {
@@ -194,28 +245,37 @@ function getRoundSeconds(health = healthState) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-function evaluateStale({ nowMs, refreshSeconds, health, snapshot: snap }) {
-  if (!(typeof refreshSeconds === "number" && Number.isFinite(refreshSeconds) && refreshSeconds > 0)) {
-    return { stale: false, elapsedSeconds: null, thresholdSeconds: null, intervalSeconds: null };
+function evaluateStale({ nowMs, refreshSeconds, effectiveRefreshSeconds, health, snapshot: snap }) {
+  const basisInfo = effectiveRefreshSeconds != null && Number.isFinite(effectiveRefreshSeconds) && effectiveRefreshSeconds > 0
+    ? {
+      intervalSeconds: refreshSeconds > 0 ? Math.max(effectiveRefreshSeconds, refreshSeconds) : effectiveRefreshSeconds,
+      basis: "effective"
+    }
+    : (typeof refreshSeconds === "number" && Number.isFinite(refreshSeconds) && refreshSeconds > 0
+      ? { intervalSeconds: refreshSeconds, basis: "configured" }
+      : { intervalSeconds: null, basis: null });
+  const interval = basisInfo.intervalSeconds;
+  if (!(interval > 0)) {
+    return { stale: false, elapsedSeconds: null, thresholdSeconds: null, intervalSeconds: null, basis: null };
   }
-  const thresholdSeconds = 3 * refreshSeconds;
+  const thresholdSeconds = 3 * interval;
   const lastRunMs = parseUtcMs(health?.last_run_utc);
   const sym = snap ? health?.symbols?.[snap.symbol] : null;
-  const dataMs = parseUtcMs(snap?.fetch_finished_utc ?? sym?.last_success_utc);
+  const dataMs = parseUtcMs(sym?.last_success_utc ?? snap?.fetch_finished_utc);
   if (lastRunMs !== null) {
     const runAge = (nowMs - lastRunMs) / 1000;
     if (runAge > thresholdSeconds) {
-      return { stale: true, elapsedSeconds: runAge, thresholdSeconds, intervalSeconds: refreshSeconds };
+      return { stale: true, elapsedSeconds: runAge, thresholdSeconds, intervalSeconds: interval, basis: basisInfo.basis };
     }
   }
   const activelyFetching = sym?.fetching === true || (sym?.fetching == null && health?.market_open === true);
   if (snap && snap.data_source !== "synthetic" && dataMs !== null && (activelyFetching || lastRunMs === null)) {
     const dataAge = (nowMs - dataMs) / 1000;
     if (dataAge > thresholdSeconds) {
-      return { stale: true, elapsedSeconds: dataAge, thresholdSeconds, intervalSeconds: refreshSeconds };
+      return { stale: true, elapsedSeconds: dataAge, thresholdSeconds, intervalSeconds: interval, basis: basisInfo.basis };
     }
   }
-  return { stale: false, elapsedSeconds: null, thresholdSeconds, intervalSeconds: refreshSeconds };
+  return { stale: false, elapsedSeconds: null, thresholdSeconds, intervalSeconds: interval, basis: basisInfo.basis };
 }
 
 function currentNowMs() {
@@ -454,50 +514,85 @@ function setOptions(id, entries) {
   byId(id).replaceChildren(...entries.map(([value, label]) => new Option(label, value)));
 }
 
-async function fetchJson(path, options) {
-  const response = await fetch(path, options);
+async function fetchWithTimeout(path, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(path, controller ? { ...options, signal: controller.signal } : options);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+async function fetchJson(path, options, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const response = await fetchWithTimeout(path, options, timeoutMs);
   if (!response.ok) throw new Error(`HTTP ${response.status} ${path}`);
   return response.json();
 }
 
+function formatIntervalSummary(configured, effective) {
+  if (effective != null && configured != null) {
+    return effective !== configured
+      ? copy.intervalEffectiveAdjusted(number.format(configured), number.format(effective))
+      : copy.intervalWithEffective(number.format(configured), number.format(effective));
+  }
+  if (effective != null) return copy.seconds(effective);
+  if (configured != null) return copy.seconds(configured);
+  return copy.noData;
+}
+
 function renderFreshness() {
-  const lastRun = healthState?.last_run_utc ?? null;
+  const lastPublish = healthState?.last_publish_utc ?? null;
+  const symSuccess = snapshot ? healthState?.symbols?.[snapshot.symbol]?.last_success_utc ?? null : null;
   const roundSec = getRoundSeconds();
-  const intervalSec = getRefreshSeconds();
+  const basisInfo = getStaleBasis();
   const freshness = byId("freshness-meta");
-  const lastRunEt = lastRun ? `${copy.et} ${formatTime(eastern, lastRun)}` : copy.noData;
+  const lastPublishEt = lastPublish ? `${copy.et} ${formatTime(eastern, lastPublish)}` : copy.noData;
   const roundText = roundSec != null ? copy.seconds(roundSec) : copy.noData;
-  const intervalText = intervalSec != null ? copy.seconds(intervalSec) : copy.noData;
-  freshness.textContent = `${copy.lastFetch} ${lastRunEt} · ${copy.roundDuration} ${roundText} · ${copy.refreshInterval} ${intervalText}`;
-  freshness.title = lastRun
-    ? `${copy.lastRun} ${lastRun} · ${copy.local} ${formatTime(local, lastRun)}`
-    : copy.noData;
+  const intervalText = formatIntervalSummary(basisInfo.configuredSeconds, basisInfo.effectiveSeconds);
+  freshness.textContent = `${copy.lastFetch} ${lastPublishEt} · ${copy.roundDuration} ${roundText} · ${copy.refreshInterval} ${intervalText}`;
+  const titleParts = [
+    `${copy.lastPublish} ${lastPublish ?? copy.noData}`,
+    lastPublish ? `${copy.local} ${formatTime(local, lastPublish)}` : null,
+    symSuccess ? `${snapshot.symbol} ${copy.lastSuccess} ${symSuccess}` : null
+  ].filter(Boolean);
+  freshness.title = titleParts.join(" · ");
 
   const warning = byId("stale-warning");
   const status = evaluateStale({
     nowMs: currentNowMs(),
-    refreshSeconds: intervalSec,
+    refreshSeconds: basisInfo.configuredSeconds,
+    effectiveRefreshSeconds: basisInfo.effectiveSeconds,
     health: healthState,
     snapshot
   });
   warning.hidden = !status.stale;
   warning.textContent = status.stale
-    ? copy.staleWarning(status.elapsedSeconds, status.thresholdSeconds, status.intervalSeconds)
+    ? copy.staleWarning(
+      status.elapsedSeconds,
+      status.thresholdSeconds,
+      status.intervalSeconds,
+      copy.staleBasis[status.basis] ?? copy.refreshInterval
+    )
     : "";
 
   const versionNode = byId("session-table-version");
   versionNode.textContent = copy.sessionTableVersion(extractSessionTableVersion(healthState, snapshot?.symbol));
+  if (updateSettingsTiming) updateSettingsTiming();
 }
 
 function renderHealth(health, symbols = Object.keys(health.symbols ?? {})) {
   const state = (value, on, off) => value === true ? on : value === false ? off : copy.noData;
   const roundSec = getRoundSeconds(health);
-  const intervalSec = getRefreshSeconds(currentConfig, health, configLimits);
+  const configuredSec = getConfiguredRefreshSeconds(currentConfig, health, configLimits);
+  const effectiveSec = getEffectiveRefreshSeconds(health);
   byId("server-time").textContent = `${copy.serverTime} · ${health.server_time_utc ?? copy.noData}`;
   const fields = [
     [copy.lastRun, health.last_run_utc ?? copy.noData],
+    [copy.lastPublish, health.last_publish_utc ?? copy.noData],
     [copy.roundDuration, roundSec != null ? copy.seconds(roundSec) : copy.noData],
-    [copy.refreshInterval, intervalSec != null ? copy.seconds(intervalSec) : copy.noData],
+    [copy.configuredInterval, configuredSec != null ? copy.seconds(configuredSec) : copy.noData],
+    [copy.effectiveInterval, effectiveSec != null ? copy.seconds(effectiveSec) : copy.noData],
     [copy.marketOpen, state(health.market_open, copy.open, copy.closed)],
     [copy.opend, state(health.opend_reachable, copy.reachable, copy.unreachable)]
   ];
@@ -514,7 +609,17 @@ function renderHealth(health, symbols = Object.keys(health.symbols ?? {})) {
   if (snapshot && !byId("dashboard").hidden) renderSummary(currentView());
 }
 
+function setBackendUnavailableUI(message = copy.backendUnavailable) {
+  backendAvailable = false;
+  byId("settings-status").textContent = message;
+  const btn = byId("reconnect-backend");
+  btn.hidden = false;
+  btn.disabled = false;
+}
+
 async function refreshHealthState({ stopOnError = false } = {}) {
+  if (healthRefreshInFlight) return backendAvailable;
+  healthRefreshInFlight = true;
   const sequence = ++healthSequence;
   try {
     const latest = await fetchJson("/api/health", { cache: "no-store" });
@@ -526,12 +631,11 @@ async function refreshHealthState({ stopOnError = false } = {}) {
     return true;
   } catch {
     if (sequence !== healthSequence) return false;
-    if (stopOnError) {
-      backendAvailable = false;
-      byId("settings-status").textContent = copy.backendUnavailable;
-    }
+    if (stopOnError) setBackendUnavailableUI(copy.backendUnavailable);
     renderHealth(healthState, currentConfig?.symbols);
     return false;
+  } finally {
+    healthRefreshInFlight = false;
   }
 }
 
@@ -569,20 +673,42 @@ function scheduleRefresh() {
   }, seconds * 1000);
 }
 
-async function runAutoRefresh() {
-  if (refreshInFlight || document.hidden || document.visibilityState === "hidden") return;
-  refreshInFlight = true;
+async function refreshDataRound() {
+  if (!backendAvailable && snapshot?.data_source === "synthetic") return;
+  let target = activeEntry;
+  let forceFullRender = false;
   try {
-    const tasks = [];
-    if (activeEntry && (backendAvailable || snapshot?.data_source !== "synthetic")) {
-      tasks.push(showSymbol(activeEntry, { background: true }));
+    const index = await fetchJson("data/index.json", { cache: "no-store" });
+    if (Array.isArray(index) && index.length) {
+      symbolIndex = index;
+      const selected = byId("symbol").value || activeEntry?.symbol || "";
+      setOptions("symbol", index.map(entry => [entry.symbol, entry.symbol.split(".").at(-1)]));
+      byId("symbol").disabled = false;
+      const match = index.find(entry => entry.symbol === selected) ?? index[0];
+      byId("symbol").value = match.symbol;
+      forceFullRender = byId("dashboard").hidden || !activeEntry || activeEntry.symbol !== match.symbol;
+      target = match;
     }
-    if (backendAvailable) {
-      tasks.push(refreshHealthState({ stopOnError: true }));
-    }
-    await Promise.all(tasks);
+  } catch (error) {
+    // Keep the currently rendered dashboard and symbol selection on transient index errors.
+    console.warn(error);
+  }
+  if (target) {
+    await showSymbol(target, { background: !forceFullRender });
+  }
+}
+
+async function runAutoRefresh() {
+  if (dataRefreshInFlight || document.hidden || document.visibilityState === "hidden") return;
+  dataRefreshInFlight = true;
+  if (backendAvailable) {
+    // Run health independently with its own in-flight guard and timeout so slow health never stalls chart refreshes.
+    void refreshHealthState({ stopOnError: true });
+  }
+  try {
+    await refreshDataRound();
   } finally {
-    refreshInFlight = false;
+    dataRefreshInFlight = false;
     renderFreshness();
     scheduleRefresh();
   }
@@ -607,29 +733,10 @@ function inRange(value, spec) {
   return true;
 }
 
-async function reloadSymbolIndex() {
-  try {
-    const index = await fetchJson("data/index.json", { cache: "no-store" });
-    if (!Array.isArray(index) || !index.length) return;
-    symbolIndex = index;
-    const selected = byId("symbol").value;
-    setOptions("symbol", index.map(entry => [entry.symbol, entry.symbol.split(".").at(-1)]));
-    byId("symbol").disabled = false;
-    const match = index.find(entry => entry.symbol === selected) ?? index[0];
-    byId("symbol").value = match.symbol;
-    if (!activeEntry || activeEntry.symbol !== match.symbol) {
-      await showSymbol(match);
-    } else {
-      activeEntry = match;
-    }
-  } catch (error) {
-    console.warn(error);
-  }
-}
-
-async function startSettings() {
+async function loadBackendConfig() {
   const form = byId("settings-form");
   const status = byId("settings-status");
+  const reconnectBtn = byId("reconnect-backend");
   const symbolsInput = byId("settings-symbols");
   const save = byId("save-settings");
   const numericFields = [
@@ -649,15 +756,15 @@ async function startSettings() {
   const qList = byId("param-q-list");
   let qDraft = {};
 
-  status.textContent = copy.settingsLoading;
+  reconnectBtn.disabled = true;
+  status.textContent = settingsBound ? copy.reconnectingBackend : copy.settingsLoading;
   try {
     const [configResponse] = await Promise.all([
-      fetch("/api/config", { cache: "no-store" }),
+      fetchWithTimeout("/api/config", { cache: "no-store" }),
       refreshHealthState()
     ]);
     if (!configResponse.ok) {
-      backendAvailable = false;
-      status.textContent = configResponse.status === 500 ? copy.configLoadError : copy.backendUnavailable;
+      setBackendUnavailableUI(configResponse.status === 500 ? copy.configLoadError : copy.backendUnavailable);
       return;
     }
     const payload = await configResponse.json();
@@ -667,9 +774,9 @@ async function startSettings() {
     currentConfig = payload.config;
     configLimits = payload.limits;
     backendAvailable = true;
+    reconnectBtn.hidden = true;
   } catch {
-    backendAvailable = false;
-    status.textContent = copy.backendUnavailable;
+    setBackendUnavailableUI(copy.backendUnavailable);
     return;
   }
 
@@ -696,39 +803,51 @@ async function startSettings() {
   if (rSpec.max != null) rInput.max = rSpec.max;
   byId("hint-r").textContent = `${formatRangeText(rSpec)} · ${copy.defaultBlankSpec(rSpec.spec_default ?? copy.noData)}`;
   const qSpec = limits.q ?? {};
-  const qDefaultsText = Object.entries(qSpec.spec_defaults ?? {})
+  const specDefaults = qSpec.spec_defaults ?? {};
+  const qDefaultsText = Object.entries(specDefaults)
     .map(([sym, value]) => `${sym} ${value}`).join("、") || copy.noData;
   const qRangeText = qSpec.min != null || qSpec.max != null ? formatRangeText(qSpec) : "";
   byId("hint-q").textContent = copy.qHelp(qDefaultsText, qRangeText);
 
   const renderQInputs = () => {
     const validSymbols = parseSymbolList(symbolsInput.value).filter(sym => symbolPattern.test(sym));
+    const activeSet = new Set(validSymbols);
     const ordered = [...new Set([...validSymbols, ...Object.keys(qDraft)])];
-    const specDefaults = qSpec.spec_defaults ?? {};
     qList.replaceChildren(...ordered.map(sym => {
+      const hasDefault = Object.hasOwn(specDefaults, sym);
+      const isRequired = activeSet.has(sym) && !hasDefault;
       const label = element("label");
       const title = element("span", sym);
+      if (isRequired) title.append(element("span", "*", "required-mark"));
       const input = element("input");
       input.type = "number";
       input.step = "any";
       input.dataset.qSymbol = sym;
+      input.required = isRequired;
       if (qSpec.min != null) input.min = qSpec.min;
       if (qSpec.max != null) input.max = qSpec.max;
       input.value = qDraft[sym] ?? "";
       input.addEventListener("input", () => {
         qDraft[sym] = input.value;
       });
-      const hint = element("small", copy.qDefaultHint(specDefaults[sym]), "field-hint");
+      const hintText = hasDefault
+        ? copy.qDefaultHint(specDefaults[sym])
+        : (isRequired ? copy.qRequiredHint : copy.qOptionalUnused);
+      const hint = element("small", hintText, "field-hint");
       label.append(title, input, hint);
       return label;
     }));
   };
+  activeRenderQInputs = renderQInputs;
 
-  const updateTimingText = () => {
-    byId("settings-timing").textContent = copy.settingsTiming(getRefreshSeconds());
+  updateSettingsTiming = () => {
+    byId("settings-timing").textContent = copy.settingsTiming(
+      getConfiguredRefreshSeconds(),
+      getEffectiveRefreshSeconds()
+    );
   };
 
-  const fill = config => {
+  fillSettingsForm = config => {
     symbolsInput.value = (config.symbols ?? defaultSymbols ?? []).join(", ");
     for (const field of numericFields) {
       const value = config[field.key] ?? limits[field.key]?.default;
@@ -745,15 +864,18 @@ async function startSettings() {
       if (value != null) qDraft[sym] = String(value);
     }
     renderQInputs();
-    updateTimingText();
+    updateSettingsTiming();
   };
 
-  fill(currentConfig);
+  fillSettingsForm(currentConfig);
   renderHealth(healthState, currentConfig.symbols);
-  symbolsInput.addEventListener("input", renderQInputs);
   form.hidden = false;
   status.textContent = "";
   scheduleRefresh();
+
+  if (settingsBound) return;
+  settingsBound = true;
+  symbolsInput.addEventListener("input", () => activeRenderQInputs());
 
   const setFormDisabled = disabled => {
     for (const control of form.querySelectorAll("input, button")) control.disabled = disabled;
@@ -772,7 +894,7 @@ async function startSettings() {
     const next = { ...currentConfig, symbols: list };
     for (const field of numericFields) {
       const input = byId(field.id);
-      const spec = limits[field.key] ?? {};
+      const spec = configLimits[field.key] ?? {};
       const value = input.valueAsNumber;
       const valid = (field.integer ? Number.isInteger(value) : Number.isFinite(value)) && inRange(value, spec);
       if (!valid) {
@@ -791,8 +913,8 @@ async function startSettings() {
       next.r = null;
     } else {
       const rNum = Number(rRaw);
-      if (!inRange(rNum, rSpec)) {
-        status.textContent = copy.invalidNumber(copy.paramR, formatRangeText(rSpec));
+      if (!inRange(rNum, configLimits.r ?? {})) {
+        status.textContent = copy.invalidNumber(copy.paramR, formatRangeText(configLimits.r ?? {}));
         rInput.focus();
         return;
       }
@@ -800,35 +922,46 @@ async function startSettings() {
     }
 
     const nextQ = {};
+    const qInputsBySymbol = new Map();
     for (const input of qList.querySelectorAll("input[data-q-symbol]")) {
       const sym = input.dataset.qSymbol;
+      qInputsBySymbol.set(sym, input);
       const raw = input.value.trim();
       if (raw === "") continue;
       const qNum = Number(raw);
-      if (!qKeyPattern.test(sym) || !inRange(qNum, qSpec)) {
-        status.textContent = copy.invalidQ(sym, formatRangeText(qSpec));
+      if (!qKeyPattern.test(sym) || !inRange(qNum, configLimits.q ?? {})) {
+        status.textContent = copy.invalidQ(sym, formatRangeText(configLimits.q ?? {}));
         input.focus();
         return;
       }
       nextQ[sym] = qNum;
+    }
+    const currentSpecDefaults = configLimits.q?.spec_defaults ?? {};
+    for (const sym of list) {
+      if (!Object.hasOwn(currentSpecDefaults, sym) && !Object.hasOwn(nextQ, sym)) {
+        status.textContent = copy.missingQ(sym);
+        qInputsBySymbol.get(sym)?.focus();
+        return;
+      }
     }
     next.q = nextQ;
 
     setFormDisabled(true);
     status.textContent = copy.savingSettings;
     try {
-      const response = await fetch("/api/config", {
+      const response = await fetchWithTimeout("/api/config", {
         method: "PUT",
         headers: { "Content-Type": "application/json", "X-GEX-Request": "1" },
         body: JSON.stringify(next)
       });
       if (response.ok) {
         backendAvailable = true;
+        reconnectBtn.hidden = true;
         currentConfig = await response.json();
-        fill(currentConfig);
+        fillSettingsForm(currentConfig);
         renderHealth(healthState, currentConfig.symbols);
         void refreshHealthState();
-        void reloadSymbolIndex();
+        void refreshDataRound();
         scheduleRefresh();
         status.textContent = copy.savedSettings;
       } else {
@@ -848,6 +981,13 @@ async function startSettings() {
       save.disabled = false;
     }
   });
+}
+
+async function startSettings() {
+  byId("reconnect-backend").addEventListener("click", () => {
+    void loadBackendConfig();
+  });
+  await loadBackendConfig();
 }
 
 async function showSymbol(entry, { background = false } = {}) {
@@ -961,20 +1101,21 @@ async function start() {
     }
   });
   startStaleCheckTimer();
+  byId("symbol").addEventListener("change", event => {
+    void showSymbol(symbolIndex.find(entry => entry.symbol === event.target.value));
+  });
   try {
     const index = await fetchJson("data/index.json", { cache: "no-store" });
     if (!index.length) throw new Error("No results in sample index");
     symbolIndex = index;
     setOptions("symbol", index.map(entry => [entry.symbol, entry.symbol.split(".").at(-1)]));
     byId("symbol").disabled = false;
-    byId("symbol").addEventListener("change", event => {
-      void showSymbol(symbolIndex.find(entry => entry.symbol === event.target.value));
-    });
     await showSymbol(index[0]);
-    scheduleRefresh();
   } catch (error) {
     byId("status").textContent = copy.loadError;
     console.error(error);
+  } finally {
+    scheduleRefresh();
   }
 }
 
@@ -986,8 +1127,12 @@ if (typeof module !== "undefined" && module.exports) {
     formatSpotSource,
     extractSessionTableVersion,
     evaluateStale,
+    getConfiguredRefreshSeconds,
+    getEffectiveRefreshSeconds,
+    getStaleBasis,
     getRefreshSeconds,
     getRoundSeconds,
+    formatIntervalSummary,
     formatRangeText,
     parseSymbolList
   };

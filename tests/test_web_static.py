@@ -47,16 +47,22 @@ def test_web_full_settings_safe_dom_and_refresh_pause():
         "settings-symbols", "max-expiries", "refresh-seconds", "close-buffer-minutes",
         "fetch-premarket", "fetch-overnight", "param-r", "param-q-list", "aggregate-first-n",
         "history-every-minutes", "history-retention-days", "history-min-free-gb",
-        "freshness-meta", "stale-warning", "session-table-version",
+        "freshness-meta", "stale-warning", "session-table-version", "reconnect-backend",
     ]
     for element_id in required_ids:
         assert f'id="{element_id}"' in html, element_id
 
-    # Auto-refresh pauses on hidden tab and resumes on visible tab.
+    # Auto-refresh pauses on hidden tab, uses timeout/decoupled health, and tracks T14 fields.
     assert "visibilitychange" in js
     assert "document.hidden" in js
     assert "clearRefreshTimer" in js
     assert "X-GEX-Request" in js
+    assert "AbortController" in js
+    assert "dataRefreshInFlight" in js
+    assert "healthRefreshInFlight" in js
+    assert "last_publish_utc" in js
+    assert "effective_refresh_seconds" in js
+    assert "允许取数" in js and "未启用取数" in js
 
 
 def test_web_js_session_and_stale_helpers():
@@ -133,6 +139,31 @@ assert.strictEqual(closedSession.stale, false);
 
 const noInterval = app.evaluateStale({ nowMs: baseMs, refreshSeconds: null, health: {}, snapshot: null });
 assert.strictEqual(noInterval.stale, false);
+
+const effectiveFresh = app.evaluateStale({
+  nowMs: baseMs,
+  refreshSeconds: 15,
+  effectiveRefreshSeconds: 34,
+  health: { last_run_utc: "2026-12-09T19:58:40Z", symbols: {} },
+  snapshot: null
+});
+assert.strictEqual(effectiveFresh.stale, false);
+assert.strictEqual(effectiveFresh.thresholdSeconds, 102);
+assert.strictEqual(effectiveFresh.basis, "effective");
+
+const effectiveStale = app.evaluateStale({
+  nowMs: baseMs,
+  refreshSeconds: 15,
+  effectiveRefreshSeconds: 34,
+  health: { last_run_utc: "2026-12-09T19:58:10Z", symbols: {} },
+  snapshot: null
+});
+assert.strictEqual(effectiveStale.stale, true);
+assert.strictEqual(effectiveStale.thresholdSeconds, 102);
+assert.strictEqual(effectiveStale.basis, "effective");
+
+const intervalText = app.formatIntervalSummary(15, 34);
+assert(intervalText.includes("15") && intervalText.includes("34"), intervalText);
 console.log(JSON.stringify({ ok: true }));
 """
     result = subprocess.run(

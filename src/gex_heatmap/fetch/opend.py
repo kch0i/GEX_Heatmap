@@ -5,6 +5,7 @@ the project GEX specification (v0.2.4). Only quote endpoints on localhost are us
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 import math
 import sys
@@ -21,6 +22,7 @@ ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # Using 29-day delta keeps inclusive span <= 30 calendar days.
 MAX_CHAIN_WINDOW_DAYS = 29
 DEFAULT_CHAIN_INTERVAL = 3.1
+_CHAIN_REFRESH_SECONDS = 3600
 _NY_TZ = ZoneInfo("America/New_York")
 _MISSING_STRINGS = frozenset({"", "N/A", "NA", "NAN", "NULL", "NONE"})
 
@@ -196,6 +198,61 @@ def _group_expiry_windows(
     return windows
 
 
+@dataclass
+class ChainEntry:
+    trading_day: date
+    max_expiries: int
+    loaded_at: float
+    expiries: list[str]
+    contracts: dict[str, dict[str, Any]]
+
+
+def _load_chain(client, symbol, max_expiries, sleep, chain_interval, before_request, trading_day):
+    before_request("get_option_expiration_date")
+    ret, exp_df = client.get_option_expiration_date(symbol)
+    if ret != RET_OK:
+        raise FetchError(f"get_option_expiration_date failed for {symbol}: ret={ret}")
+    raw_expiries = {
+        str(row["strike_time"]).strip()
+        for row in _df_rows(exp_df)
+        if not _is_missing(row.get("strike_time"))
+    }
+    expiries = sorted(exp for exp in raw_expiries if trading_day is None or exp >= trading_day.isoformat())
+    selected_expiries = expiries[:max_expiries]
+    selected_expiry_set = set(selected_expiries)
+    contracts = {}
+    for index, (start, end) in enumerate(_group_expiry_windows(selected_expiries)):
+        if index and chain_interval:
+            sleep(chain_interval)
+        before_request("get_option_chain")
+        ret, chain_df = client.get_option_chain(symbol, start=start, end=end)
+        if ret != RET_OK:
+            raise FetchError(f"get_option_chain failed for {symbol} window {start}..{end}: ret={ret}")
+        for row in _df_rows(chain_df):
+            if _is_missing(row.get("code")):
+                continue
+            expiry = row.get("strike_time")
+            expiry = start if _is_missing(expiry) else str(expiry).strip()
+            if expiry in selected_expiry_set:
+                contracts[str(row["code"]).strip()] = {
+                    "expiry": expiry,
+                    "type": _to_option_type(row.get("option_type")),
+                    "strike": _to_float(row.get("strike_price")),
+                }
+    return selected_expiries, contracts
+
+
+def _spot(spot_row, session):
+    field = {"premarket": "pre_price", "after_hours": "after_price"}.get(session, "last_price")
+    price = _to_float(spot_row.get(field))
+    volume_field = {"pre_price": "pre_volume", "after_price": "after_volume"}.get(field)
+    volume = _to_float(spot_row.get(volume_field)) if volume_field else None
+    if field != "last_price" and (price is None or price <= 0 or (volume is not None and volume <= 0)):
+        field = "last_price"
+        price = _to_float(spot_row.get(field))
+    return price, field if price is not None and price > 0 else None
+
+
 def fetch_snapshot(
     client: QuoteClient,
     symbol: str,
@@ -207,6 +264,10 @@ def fetch_snapshot(
     batch_size: int = 400,
     batch_interval: float = 0.6,
     chain_interval: float = DEFAULT_CHAIN_INTERVAL,
+    session: str = "regular",
+    trading_day: date | None = None,
+    chain_cache: dict[str, ChainEntry] | None = None,
+    before_request: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Fetch option chain and snapshots from OpenD and return a `chain_snapshot_v1` dict."""
     if isinstance(max_expiries, bool) or not isinstance(max_expiries, int) or max_expiries < 1:
@@ -220,9 +281,13 @@ def fetch_snapshot(
 
     resolved_params = dict(params) if params is not None else snapshot_params(symbol)
 
-    fetch_started_utc = _format_utc(clock())
+    fetch_started = clock()
+    fetch_started_utc = _format_utc(fetch_started)
+    if before_request is None:
+        before_request = lambda _: None
 
     # 1. Underlying spot snapshot
+    before_request("get_market_snapshot")
     ret, spot_df = client.get_market_snapshot([symbol])
     if ret != RET_OK:
         raise FetchError(f"get_market_snapshot (underlying) failed for {symbol}: ret={ret}")
@@ -230,52 +295,23 @@ def fetch_snapshot(
     if not spot_rows:
         raise FetchError(f"get_market_snapshot (underlying) returned no rows for {symbol}")
     spot_row = spot_rows[0]
-    spot = _to_float(spot_row.get("last_price"))
+    spot, spot_source = _spot(spot_row, session)
     spot_time_utc = _parse_ny_to_utc(spot_row.get("update_time"))
 
-    # 2. Option expiration dates
-    ret, exp_df = client.get_option_expiration_date(symbol)
-    if ret != RET_OK:
-        raise FetchError(f"get_option_expiration_date failed for {symbol}: ret={ret}")
-    exp_rows = _df_rows(exp_df)
-    raw_expiries = {
-        str(row["strike_time"]).strip()
-        for row in exp_rows
-        if not _is_missing(row.get("strike_time"))
-    }
-    selected_expiries = sorted(raw_expiries)[:max_expiries]
-    selected_expiry_set = set(selected_expiries)
-
-    # 3. Option chain in <=30-day windows (respecting Futu's 10 req/30s and 30-day span limits)
-    chain_meta: dict[str, dict[str, Any]] = {}
-    ordered_codes: list[str] = []
-    expiry_windows = _group_expiry_windows(selected_expiries)
-    for win_idx, (win_start, win_end) in enumerate(expiry_windows):
-        if win_idx > 0 and chain_interval > 0:
-            sleep(chain_interval)
-        ret, chain_df = client.get_option_chain(symbol, start=win_start, end=win_end)
-        if ret != RET_OK:
-            raise FetchError(
-                f"get_option_chain failed for {symbol} window {win_start}..{win_end}: ret={ret}"
-            )
-        for row in _df_rows(chain_df):
-            code_raw = row.get("code")
-            if _is_missing(code_raw):
-                continue
-            code = str(code_raw).strip()
-            row_expiry = row.get("strike_time")
-            resolved_expiry = (
-                str(row_expiry).strip() if not _is_missing(row_expiry) else win_start
-            )
-            if resolved_expiry not in selected_expiry_set:
-                continue
-            if code not in chain_meta:
-                ordered_codes.append(code)
-            chain_meta[code] = {
-                "expiry": resolved_expiry,
-                "type": _to_option_type(row.get("option_type")),
-                "strike": _to_float(row.get("strike_price")),
-            }
+    if chain_cache is not None and trading_day is None:
+        trading_day = fetch_started.astimezone(_NY_TZ).date()
+    cached = chain_cache.get(symbol) if chain_cache is not None else None
+    if (cached is not None and cached.trading_day == trading_day
+            and cached.max_expiries == max_expiries
+            and time.monotonic() - cached.loaded_at < _CHAIN_REFRESH_SECONDS):
+        selected_expiries, chain_meta = cached.expiries, cached.contracts
+    else:
+        selected_expiries, chain_meta = _load_chain(
+            client, symbol, max_expiries, sleep, chain_interval, before_request, trading_day
+        )
+        if chain_cache is not None and chain_meta:
+            chain_cache[symbol] = ChainEntry(trading_day, max_expiries, time.monotonic(), selected_expiries, chain_meta)
+    ordered_codes = list(chain_meta)
 
     # 4. Batched market snapshots for all option contracts
     snap_by_code: dict[str, dict[str, Any]] = {}
@@ -283,6 +319,7 @@ def fetch_snapshot(
         if batch_idx > 0 and batch_interval > 0:
             sleep(batch_interval)
         batch_codes = ordered_codes[start : start + batch_size]
+        before_request("get_market_snapshot")
         ret, snap_df = client.get_market_snapshot(batch_codes)
         if ret != RET_OK:
             raise FetchError(
@@ -328,6 +365,7 @@ def fetch_snapshot(
         "data_source": "futu_opend",
         "as_of_utc": fetch_finished_utc,
         "spot": spot,
+        "spot_source": spot_source,
         "spot_time_utc": spot_time_utc,
         "fetch_started_utc": fetch_started_utc,
         "fetch_finished_utc": fetch_finished_utc,

@@ -10,52 +10,9 @@ import re
 from threading import Lock
 from urllib.parse import urlsplit
 
-from ._storage import DEFAULT_CONFIG, EDITABLE_LIMITS, load_config, validate_config, write_json
-from .params import DEFAULT_DIVIDEND_YIELD, DEFAULT_PARAMS
+from ._storage import CONFIG_SCHEMA, load_config, validate_config, write_json
 
 MAX_BODY = 16 * 1024
-CONFIG_LIMITS = {
-    "symbols": {
-        "type": "symbols",
-        "min_items": 1,
-        "max_items": 5,
-        "pattern": r"US\.[A-Z]+",
-        "unique": True,
-        "default": ["US.SPY", "US.QQQ"],
-    },
-    "max_expiries": {"type": "integer", "min": 1, "max": 20, "default": 10},
-    "refresh_seconds": {"type": "integer", "min": 15, "max": 300, "default": 30},
-    "close_buffer_minutes": {"type": "integer", "min": 0, "max": 15, "default": 5},
-    "fetch_premarket": {"type": "boolean", "default": False},
-    "fetch_overnight": {"type": "boolean", "default": False},
-    "r": {"type": "number", "nullable": True, "default": None, "spec_default": DEFAULT_PARAMS["r"]},
-    "q": {
-        "type": "number_map",
-        "key_pattern": r"US\.[A-Z]+",
-        "default": {},
-        "spec_defaults": dict(DEFAULT_DIVIDEND_YIELD),
-    },
-    "aggregate_first_n": {"type": "integer", "min": 0, "default": DEFAULT_PARAMS["aggregate_first_n"]},
-    "history_every_minutes": {"type": "integer", "min": 1, "max": 60, "default": 5},
-    "history_retention_days": {"type": "integer", "min": 1, "max": 365, "default": 30},
-    "history_min_free_gb": {"type": "number", "min": 0.5, "max": 100, "default": 2},
-}
-
-
-def config_limits() -> dict[str, dict]:
-    limits = {}
-    for key, base in CONFIG_LIMITS.items():
-        entry = {**base, **EDITABLE_LIMITS.get(key, {})}
-        if key in DEFAULT_CONFIG:
-            entry["default"] = DEFAULT_CONFIG[key]
-        limits[key] = entry
-    for key, extra in EDITABLE_LIMITS.items():
-        if key not in limits:
-            entry = dict(extra)
-            if key in DEFAULT_CONFIG:
-                entry.setdefault("default", DEFAULT_CONFIG[key])
-            limits[key] = entry
-    return limits
 
 
 def parse_allowed_origin(value: str) -> str:
@@ -118,7 +75,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             if self.path == "/api/config":
-                data = {"config": load_config(self.server.config_path), "limits": config_limits()}
+                data = {"config": load_config(self.server.config_path), "limits": CONFIG_SCHEMA}
             elif self.path == "/api/health":
                 try:
                     text = self.server.health_path.read_text(encoding="utf-8")

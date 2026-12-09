@@ -161,7 +161,9 @@ svg text { fill: var(--muted); font-family: inherit; }
 .settings-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 6px; }
 .settings button { color: var(--accent); }
 .settings button:disabled { opacity: 0.65; }
-#settings-status:not(:empty) { margin: 6px 0; }
+.settings-status-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 6px 0; }
+.settings-status-row:has(#settings-status:empty):has(#reconnect-backend[hidden]) { margin: 0; }
+.required-mark { color: var(--negative); font-weight: 700; margin-left: 2px; }
 .settings-health { display: flex; flex-wrap: wrap; gap: 6px 20px; margin-top: 8px; }
 .settings-symbol-health { margin: 6px 0 0; padding-inline-start: 20px; }
 .settings { overflow-wrap: anywhere; }

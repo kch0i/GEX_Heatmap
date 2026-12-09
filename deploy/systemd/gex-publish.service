@@ -1,16 +1,21 @@
 [Unit]
-Description=GEX Heatmap scheduled fetch and compute
+Description=GEX Heatmap continuous fetch and compute
 After=network-online.target opend.service
 Wants=network-online.target
 
 [Service]
-Type=oneshot
+Type=exec
+Restart=on-failure
+RestartSec=31s
 User=gex
 Group=gex
 WorkingDirectory=/var/lib/gex_heatmap
 Environment=HOME=/var/lib/gex_heatmap/home
-ExecStart=/opt/gex_heatmap/venv/bin/python -m gex_heatmap.publish --config /var/lib/gex_heatmap/config.json --out /var/lib/gex_heatmap/data --history /var/lib/gex_heatmap/history
-TimeoutStartSec=55
-MemoryMax=512M
+ExecStart=/opt/gex_heatmap/venv/bin/python -m gex_heatmap.publish --loop --config /var/lib/gex_heatmap/config.json --out /var/lib/gex_heatmap/data --history /var/lib/gex_heatmap/history
+TimeoutStopSec=60s
+MemoryMax=384M
 NoNewPrivileges=true
 PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

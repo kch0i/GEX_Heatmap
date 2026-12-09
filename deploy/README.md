@@ -253,7 +253,7 @@ sudo ls -ld /run/caddy
 ### 查看服务和定时器状态
 
 ```bash
-for u in opend.service gex-server.service caddy.service cloudflared.service; do
+for u in opend.service gex-publish.service gex-server.service caddy.service cloudflared.service; do
   echo "=== $u ==="
   sudo systemctl show "$u" -p ActiveState -p SubState -p MainPID -p MemoryCurrent
 done
@@ -261,6 +261,14 @@ sudo systemctl list-timers 'gex-*' --no-pager
 ```
 
 > 提醒：`opend.service` 按 OpenD 要求在启动参数传入 `-login_account`，如需向他人提供排障输出，请使用上面的 `systemctl show` 摘要，避免粘贴包含完整进程树的 `systemctl status opend.service`。
+
+### 配置取数时段与刷新间隔
+
+常驻的 `gex-publish.service` 每轮开始时重读 `/var/lib/gex_heatmap/config.json`。设置 `refresh_seconds`（15–300 秒，默认 30 秒）可调整目标间隔。请求较多时会自动延长间隔，实际调度目标见 `health.json` 的 `effective_refresh_seconds`，超时情况见 `round_overrun`。
+
+各标的分别判断期权时段。默认在正规和延长时段取数，并继续取数至各标的最后收盘后 5 分钟。用 `close_buffer_minutes` 调整缓冲（0–15 分钟），用 `fetch_premarket` 和 `fetch_overnight` 开启盘前和夜盘。交易时段按美东时间计算。
+
+目前只有 SPY 与 QQQ 有默认股息率。配置其他标的时，在 `q` 中提供对应的年化连续股息率，例如 `{"US.AAPL": 0.004}`（数值仅作配置示例）。
 
 ### 查看日志
 
@@ -296,9 +304,7 @@ sudo tail -n 20 /var/lib/gex_heatmap/metrics.csv
 | `caddy_rss_kb` | Caddy 进程 RSS（kB；未运行时为 `NA`） |
 | `server_rss_kb` | `gex_heatmap.server` 后端进程 RSS（kB；未运行时为 `NA`） |
 | `cloudflared_rss_kb` | `cloudflared` 进程 RSS（kB；未运行时为 `NA`） |
-| `publish_duration_ms` | 上一次已完成 `gex-publish.service` 耗时（毫秒；运行中或未运行过为 `NA`） |
-| `publish_result` | 上一次已完成 `gex-publish.service` 的 systemd `Result`；采样时仍在运行记为 `running` |
-| `publish_exit_code` | 正常退出码（如 `0`/`1`/`2`）；被信号终止记为 `sig:<编号>`（如 `sig:15`）；运行中为 `NA` |
+| `last_round_seconds` | 从 `health.json` 读取的上一轮耗时（秒；未取得为 `NA`） |
 | `data_dir_mib` | `/var/lib/gex_heatmap` 目录占用（MiB） |
 
 ---
@@ -308,7 +314,7 @@ sudo tail -n 20 /var/lib/gex_heatmap/metrics.csv
 ### 临时停止全部服务（含在途任务）
 
 ```bash
-sudo systemctl stop gex-publish.timer gex-metrics.timer
+sudo systemctl stop gex-metrics.timer
 sudo systemctl stop gex-publish.service gex-metrics.service gex-server.service caddy.service cloudflared.service opend.service
 ```
 
@@ -320,8 +326,9 @@ sudo systemctl stop gex-publish.service gex-metrics.service gex-server.service c
 
 ```bash
 # 1. 停止并禁用定时器，再显式停止在途 oneshot 与常驻服务
-sudo systemctl disable --now gex-publish.timer gex-metrics.timer 2>/dev/null || true
-sudo systemctl stop gex-publish.service gex-metrics.service 2>/dev/null || true
+sudo systemctl disable --now gex-publish.service gex-metrics.timer 2>/dev/null || true
+sudo systemctl stop gex-metrics.service 2>/dev/null || true
+sudo systemctl disable --now gex-publish.timer 2>/dev/null || true
 sudo systemctl disable --now gex-server.service cloudflared.service opend.service 2>/dev/null || true
 
 # 2. 移除本项目 Caddy 站点片段和账号文件（如无其他项目共用 Caddy，再停用 caddy.service 并删 drop-in）

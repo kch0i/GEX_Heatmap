@@ -74,7 +74,10 @@
         <h2 id="settings-title" data-copy="settings"></h2>
         <p id="server-time" class="meta"></p>
       </div>
-      <p id="settings-status" role="status" class="meta"></p>
+      <div class="settings-status-row">
+        <p id="settings-status" role="status" class="meta"></p>
+        <button id="reconnect-backend" type="button" data-copy="reconnectBackend" hidden></button>
+      </div>
       <form id="settings-form" hidden>
         <div class="settings-grid">
           <label class="wide"><span data-copy="settingsSymbols"></span><input id="settings-symbols" type="text" required aria-describedby="hint-symbols" spellcheck="false"><small id="hint-symbols" class="field-hint"></small></label>

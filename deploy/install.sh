@@ -3,7 +3,7 @@ set -euo pipefail
 umask 022
 
 # Phase 2 installer for GEX_Heatmap:
-#   - Loopback-only OpenD (127.0.0.1:11111), publish timer, API server (127.0.0.1:8101)
+#   - Loopback-only OpenD (127.0.0.1:11111), publish service, API server (127.0.0.1:8101)
 #   - Caddy reverse proxy + static viewer with site-wide Basic Auth on 127.0.0.1:8080
 #     and Unix-socket admin API (/run/caddy/admin.sock, 0700 caddy:caddy)
 #   - gex-heatmap-passwd CLI in /usr/local/bin/
@@ -493,11 +493,16 @@ fi
 
 # 12. Install phase-2 systemd units (keep any pre-existing opend.service.d/ drop-ins
 #     and defer removing deprecated gex-web.service until new endpoints pass readiness checks).
+if [ -f /etc/systemd/system/gex-publish.timer ] || systemctl is-active --quiet gex-publish.timer 2>/dev/null || systemctl is-enabled --quiet gex-publish.timer 2>/dev/null; then
+  log "Retiring gex-publish.timer"
+  systemctl disable --now gex-publish.timer
+  rm -f /etc/systemd/system/gex-publish.timer
+fi
+
 log "Installing systemd unit files"
 for unit in \
   opend.service \
   gex-publish.service \
-  gex-publish.timer \
   gex-server.service \
   gex-metrics.service \
   gex-metrics.timer \
@@ -506,8 +511,9 @@ for unit in \
 done
 
 systemctl daemon-reload
-systemctl enable --now gex-server.service gex-publish.timer gex-metrics.timer
-systemctl restart gex-server.service
+systemctl enable --now gex-server.service gex-metrics.timer
+systemctl enable gex-publish.service
+systemctl restart gex-server.service gex-publish.service
 
 # Explicitly restart caddy so it picks up the 'gex' supplementary group and /run/caddy drop-in.
 systemctl enable caddy.service
